@@ -610,6 +610,53 @@ mod tests {
         assert_eq!(p2.hits.len(), 1);
         assert_ne!(p1.hits[0].line_id, p2.hits[0].line_id);
 
+        // Cover search_open + post-confirm offset>=total + catalog sidecar filter pushdown & Empty.
+        let simple_hits = search_open(&open, &kw, &Filters::default(), 10).unwrap();
+        assert_eq!(simple_hits.len(), 2);
+        let past_wc = search_page_open(&open, &edge_wc, &Filters::default(), 99, 10).unwrap();
+        assert!(past_wc.hits.is_empty());
+        assert_eq!(past_wc.total, 2);
+
+        let art = open.artifact.clone();
+        fs::write(
+            art.join("catalog.jsonl"),
+            r#"{"work_id":"T1578","canon":"T","title":"大乘掌珍論","author":"玄奘","dynasty":"唐","category":"中觀","work_type":"lun"}"#,
+        )
+        .unwrap();
+        let cat_filter = Filters {
+            types: vec!["lun".into()],
+            ..Filters::default()
+        };
+        let cat_page = search_page(&dir, &multi, &cat_filter, 0, 10).unwrap();
+        assert_eq!(cat_page.hits.len(), 1);
+        let empty_filter = Filters {
+            types: vec!["jing".into()],
+            ..Filters::default()
+        };
+        let empty_page = search_page(&dir, &multi, &empty_filter, 0, 10).unwrap();
+        assert!(empty_page.hits.is_empty());
+        assert_eq!(empty_page.total, 0);
+
+        // Cover post-filter + span_confirm + wildcard confirm reject branches without catalog sidecar.
+        let _ = fs::remove_file(art.join("catalog.jsonl"));
+        let near_q = cbeta_core::parse_query("真性+缘生").unwrap();
+        let reject_author = Filters {
+            authors: vec!["不存在作者".into()],
+            ..Filters::default()
+        };
+        let p_rej_auth = search_page(&dir, &near_q, &reject_author, 0, 10).unwrap();
+        assert!(p_rej_auth.hits.is_empty());
+        let tight_near = cbeta_core::ParsedQuery {
+            within_chars: Some(4),
+            ..near_q
+        };
+        let p_rej_span = search_page(&dir, &tight_near, &Filters::default(), 0, 10).unwrap();
+        assert!(p_rej_span.hits.is_empty());
+        // `?身如` recalls `身如...` via PhraseQuery, then confirm_wildcard rejects index-0 match.
+        let miss_wc = cbeta_core::parse_query("?身如").unwrap();
+        let p_rej_wc = search_page(&dir, &miss_wc, &Filters::default(), 0, 10).unwrap();
+        assert!(p_rej_wc.hits.is_empty());
+
         let _ = fs::remove_dir_all(&dir);
     }
 }
