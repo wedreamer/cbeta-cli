@@ -9,6 +9,26 @@ v0.2.0：语料生命周期（fetch / use / pull / gc）。
 
 ## [Unreleased]
 
+## [0.2.1] - 2026-11-29
+
+Performance, retrieval accuracy, and multi-client MCP/HTTP hosting improvements (fully compatible with existing `2026R2` Tantivy indexes without rebuild).
+
+### Added
+
+- Filter & pagination pushdown across CLI and MCP: `--limit`, `--offset`, `--within`, `--category`, `--dynasty`, `--juan`, and `read --start-line` (symmetric with `cbeta_search`, `cbeta_verify_quote`, `cbeta_get_passage`, and `cbeta_list_catalog` fields).
+- Script-agnostic (`--author` / `--title` / `--category` / `--dynasty`) `CatalogIndex` preloaded into `OpenIndex`, folding 繁/简 + NFKC cleanly.
+- Hosted HTTP hardening on `cbeta serve --http`: `--stateless` (`NeverSessionManager` + `application/json`), `--session-ttl` (default `3600s`), `--auth-token` (Bearer auth), `--allowed-host`, `--max-concurrency` semaphore, `GET /healthz`, 2s fail-safe `CURRENT` hot-reload, and structured `tracing` latency logs (`>= 200ms` slow query warnings).
+- Compact single-line JSON payloads on MCP tool responses and full `--script s|t` support across `search`, `verify`, `get`, `read`, and `cite`.
+
+### Fixed
+
+- Pre-TopDocs Tantivy filter pushdown (`ConstScoreQuery` for `work_id` / `juan` resolved via `CatalogIndex`) fixes empty/wrong results on `--work` and `--type`.
+- True single-character `?` wildcard matching via `PhraseQuery::new_with_offset` + `confirm_wildcard`.
+- Space-separated multi-word queries without operators now split into `keyword` AND clauses instead of failing on spaces.
+- Three-tier `verify` original-text checking: `norm_hash` exact → in-line substring → head/mid/tail anchor FST cross-line exact match (populates `matched_lines`), plus rarest-24 `doc_freq` 2-gram recall and cross-line `normalized_levenshtein` reranking.
+- `get -C` FST `TermDictionary::range()` neighbor lookup replacing full-juan scan, plus `ReloadPolicy::Manual` for immutable artifacts.
+- Tantivy bulk writer 128 MB default heap (`CBETA_WRITER_HEAP_MB`) + post-commit segment merge (>4 segments) with deterministic single-thread writes for small corpora.
+
 ## [0.2.0] - 2026-09-11
 
 Corpus lifecycle for offline CBETA: fetch a pinned xml-p5 release into

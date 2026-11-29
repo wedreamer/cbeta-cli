@@ -2,11 +2,15 @@
 
 use std::fs;
 use std::path::{Path, PathBuf};
+use std::sync::Arc;
 
+use cbeta_core::IndexInfo;
 use cbeta_index::{build_line_schema, register_tokenizers, LineSchema};
+use serde::Deserialize;
 use tantivy::directory::MmapDirectory;
-use tantivy::Index;
+use tantivy::{Index, IndexReader, ReloadPolicy};
 
+use crate::catalog::CatalogIndex;
 use crate::error::{Error, Result};
 
 /// Resolve `{root}/CURRENT` (or the sole artifact dir) to an absolute path.
@@ -51,6 +55,14 @@ pub fn open_search_index(root: &Path) -> Result<(Index, LineSchema, PathBuf)> {
     Ok((index, fields, art))
 }
 
+/// Build a manual-reload reader (avoids background file-watcher threads on immutable artifacts).
+pub(crate) fn manual_reader(index: &Index) -> Result<IndexReader> {
+    Ok(index
+        .reader_builder()
+        .reload_policy(ReloadPolicy::Manual)
+        .try_into()?)
+}
+
 /// Shared open index + reloading reader for multi-request serve / MCP paths.
 ///
 /// WHY: opening mmap once avoids per-request open cost and lets concurrent
@@ -65,6 +77,10 @@ pub struct OpenIndex {
     pub root: PathBuf,
     /// Active artifact directory under `root`.
     pub artifact: PathBuf,
+    /// Preloaded catalog sidecar for O(1) metadata queries and filter pushdown.
+    pub catalog: Option<Arc<CatalogIndex>>,
+    /// Cached index metadata loaded once from `cbeta-meta.json` / `MANIFEST.json`.
+    pub meta: Option<IndexInfo>,
 }
 
 impl std::fmt::Debug for OpenIndex {
@@ -80,15 +96,55 @@ impl OpenIndex {
     /// Open the active artifact under `root` once.
     pub fn open(root: &Path) -> Result<Self> {
         let (index, fields, artifact) = open_search_index(root)?;
-        let reader = index.reader()?;
+        let reader = manual_reader(&index)?;
+        let catalog = CatalogIndex::load_from_artifact(&artifact).map(Arc::new);
+        let meta = load_artifact_meta(&artifact);
         Ok(Self {
             _index: index,
             reader,
             fields,
             root: root.to_path_buf(),
             artifact,
+            catalog,
+            meta,
         })
     }
+}
+
+#[derive(Deserialize)]
+struct ManifestFallback {
+    cbeta_tag: String,
+    scope: String,
+    scope_hash: String,
+    #[serde(default)]
+    work_count: u64,
+}
+
+fn load_artifact_meta(artifact: &Path) -> Option<IndexInfo> {
+    let meta_path = artifact.join("cbeta-meta.json");
+    if meta_path.is_file() {
+        if let Ok(raw) = fs::read_to_string(&meta_path) {
+            if let Ok(mut info) = serde_json::from_str::<IndexInfo>(&raw) {
+                info.index_path = artifact.display().to_string();
+                return Some(info);
+            }
+        }
+    }
+    let man_path = artifact.join("MANIFEST.json");
+    if man_path.is_file() {
+        if let Ok(raw) = fs::read_to_string(&man_path) {
+            if let Ok(m) = serde_json::from_str::<ManifestFallback>(&raw) {
+                return Some(IndexInfo {
+                    cbeta_tag: m.cbeta_tag.clone(),
+                    scope: m.scope,
+                    artifact_id: format!("{}+{}", m.cbeta_tag, m.scope_hash),
+                    work_count: m.work_count,
+                    index_path: artifact.display().to_string(),
+                });
+            }
+        }
+    }
+    None
 }
 
 fn fields_from_index(index: &Index) -> Result<LineSchema> {
@@ -198,6 +254,31 @@ mod tests {
         let s = format!("{open:?}");
         assert!(s.contains("OpenIndex"));
         assert!(s.contains("root") || s.contains("artifact"));
+        let _ = fs::remove_dir_all(&root);
+    }
+
+    #[test]
+    fn load_artifact_meta_manifest_fallback_and_corrupt_meta() {
+        let root = temp_root();
+        let art = write_artifact(&root, "2026R2", "meta", &sample(), &GaijiMap::default()).unwrap();
+        fs::write(root.join("CURRENT"), "2026R2-meta\n").unwrap();
+
+        fs::write(art.join("cbeta-meta.json"), "{bad-json").unwrap();
+        fs::write(
+            art.join("MANIFEST.json"),
+            r#"{"cbeta_tag":"2026R2","scope":"taisho","scope_hash":"abcd1234","work_count":2}"#,
+        )
+        .unwrap();
+        let open = OpenIndex::open(&root).unwrap();
+        let meta = open.meta.as_ref().expect("manifest fallback meta");
+        assert_eq!(meta.artifact_id, "2026R2+abcd1234");
+        assert_eq!(meta.work_count, 2);
+
+        let _ = fs::remove_file(art.join("MANIFEST.json"));
+        let _ = fs::remove_file(art.join("cbeta-meta.json"));
+        let open2 = OpenIndex::open(&root).unwrap();
+        assert!(open2.meta.is_none());
+
         let _ = fs::remove_dir_all(&root);
     }
 }

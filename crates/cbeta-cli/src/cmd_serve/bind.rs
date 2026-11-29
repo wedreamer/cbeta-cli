@@ -70,6 +70,23 @@ pub fn allowed_hosts_for(local: SocketAddr) -> Vec<String> {
     hosts
 }
 
+/// Merge loopback allowed hosts with configured extras (`*` disables Host validation).
+pub fn merge_allowed_hosts(local: SocketAddr, extra: &[String]) -> Option<Vec<String>> {
+    if extra.iter().any(|h| h.trim() == "*") {
+        return None;
+    }
+    let mut hosts = allowed_hosts_for(local);
+    for h in extra {
+        let t = h.trim();
+        if !t.is_empty() {
+            hosts.push(t.to_string());
+        }
+    }
+    hosts.sort();
+    hosts.dedup();
+    Some(hosts)
+}
+
 #[cfg(test)]
 mod tests {
     #![allow(clippy::unwrap_used, clippy::expect_used)]
@@ -129,5 +146,9 @@ mod tests {
         let h = allowed_hosts_for(addr);
         assert!(h.iter().any(|x| x == "10.0.0.5"));
         assert!(h.iter().any(|x| x == "10.0.0.5:9999"));
+
+        let merged = merge_allowed_hosts(addr, &["cbeta.example.com".into()]).unwrap();
+        assert!(merged.iter().any(|x| x == "cbeta.example.com"));
+        assert!(merge_allowed_hosts(addr, &["*".into()]).is_none());
     }
 }

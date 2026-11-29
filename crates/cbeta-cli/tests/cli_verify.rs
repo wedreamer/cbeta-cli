@@ -116,3 +116,32 @@ fn verify_tty_not_original() {
         "expected T1578 similar; got:\n{stdout}"
     );
 }
+
+#[test]
+fn verify_substring_and_multiline_and_work_filter() {
+    let (corpus, index) = built();
+    let sub = run(&corpus, &index, &["verify", "--json", "真性有为空"]);
+    assert_eq!(sub.status.code(), Some(0));
+    let sv: serde_json::Value = serde_json::from_str(&stdout_utf8(&sub)).expect("json");
+    assert_eq!(sv["is_original"], true);
+    assert_eq!(sv["exact_hit"]["line_id"], "T30n1578_p0268b21");
+
+    let multi = run(
+        &corpus,
+        &index,
+        &["verify", "--json", "如幻缘生故，无为无有实"],
+    );
+    assert_eq!(multi.status.code(), Some(0));
+    let mv: serde_json::Value = serde_json::from_str(&stdout_utf8(&multi)).expect("json");
+    assert_eq!(mv["is_original"], true);
+    assert_eq!(mv["matched_lines"].as_array().map(|a| a.len()), Some(2));
+
+    let scoped = run(
+        &corpus,
+        &index,
+        &["verify", "--json", "--work", "T0235", "真性有为空"],
+    );
+    assert_eq!(scoped.status.code(), Some(0));
+    let scv: serde_json::Value = serde_json::from_str(&stdout_utf8(&scoped)).expect("json");
+    assert_eq!(scv["is_original"], false);
+}

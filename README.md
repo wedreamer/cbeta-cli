@@ -80,12 +80,13 @@ cbeta search --save last 真性有为空
 cbeta get --from last --index 1 -C 4
 cbeta get --from last --index 1 --copy   # 引文块打到 stdout（不碰系统剪贴板）
 
-# 显示脚本：默认繁體，--script s 看简体（只影响显示，不改 line_id / 索引键）
+# 显示脚本：默认繁體，--script s 看简体（只影响显示，不改 line_id / 索引键；search/verify/get/read/cite 均支持）
 cbeta get T30n1578_p0268b21 --script s
 
-# 先找书再搜正文。`--author`/`--title` 过滤 catalog.jsonl 字段；
-# 2026R2 sidecar 目前多为 null（语料导出，不是 CLI 漏填），会空命中。
-cbeta catalog --author 玄奘 --type lun
+# 过滤、分页与邻近窗口：支持 --work / --author / --title / --type / --category / --dynasty / --canon / --juan（繁简均可）
+cbeta search --work T1585 --limit 20 --offset 0 '真如+缘起'
+cbeta read T0235 --juan 1 --limit 50 --offset 0
+cbeta catalog --author 玄奘 --type lun --limit 50
 cbeta info
 
 # 装 shell 补全 / 跑微基准
@@ -129,6 +130,14 @@ cbeta search --explain --json '空性+缘生'
 | `cbeta_get_passage` | `cbeta get` / `read` / `cite` |
 | `cbeta_list_catalog` | `cbeta catalog` |
 | `cbeta_index_info` | `cbeta info` |
+
+HTTP 托管（多客户端 / 无状态 MCP）支持以下参数及对应环境变量，并与 `cbeta use` 索引热切换（约 2s）与 `/healthz` 就绪探针配合：
+
+- `--stateless` / `CBETA_HTTP_STATELESS=1`：无状态 JSON 响应模式（免 `mcp-session-id`，避免多实例或重启后会话失效）
+- `--session-ttl <secs>` / `CBETA_HTTP_SESSION_TTL`：有状态会话保活秒数（默认 `3600`）
+- `--auth-token <token>` / `CBETA_HTTP_TOKEN`：保护 `/search` 与 `/mcp` 的 Bearer 鉴权（`/healthz` 保持开放）
+- `--allowed-host <host>` / `CBETA_ALLOWED_HOSTS`：逗号分隔允许的域名 / Host 头（传 `*` 关闭 Host 校验）
+- `--max-concurrency <n>` / `CBETA_HTTP_MAX_CONCURRENCY`：阻塞查询并发上限（默认 `16`）
 
 详见 [docs/search-modes.md](docs/search-modes.md)、[docs/human-ux.md](docs/human-ux.md)。
 

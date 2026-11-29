@@ -3,15 +3,26 @@
 use std::io::{stdout, IsTerminal};
 
 use cbeta_core::{Command, Format, Hit};
-use cbeta_search::{search, Error as SearchError, DEFAULT_LIMIT};
+use cbeta_search::{search_page, Error as SearchError, DEFAULT_LIMIT};
 
 use crate::env_paths::index_root;
 
-/// Run search; exit 0 hits / 1 no-hit / 2 no-index or usage.
+/// Run search with default paging (`offset=0`, `limit=DEFAULT_LIMIT`).
+pub fn run(cmd: &Command, script: Option<&str>, save: Option<&str>) -> i32 {
+    run_paged(cmd, script, save, 0, None)
+}
+
+/// Run paginated search; exit 0 hits / 1 no-hit / 2 no-index or usage.
 ///
 /// `script`: `Some("s")` converts title/author/text for display only; never mutates `line_id`.
 /// `save`: `Some("last")` writes RAW hits to `last.json` before display (empty hits still save).
-pub fn run(cmd: &Command, script: Option<&str>, save: Option<&str>) -> i32 {
+pub fn run_paged(
+    cmd: &Command,
+    script: Option<&str>,
+    save: Option<&str>,
+    offset: usize,
+    limit: Option<usize>,
+) -> i32 {
     let Some(parsed) = cmd.parsed_query.as_ref() else {
         eprintln!("search requires a query");
         return 2;
@@ -25,8 +36,9 @@ pub fn run(cmd: &Command, script: Option<&str>, save: Option<&str>) -> i32 {
         }
     };
 
-    let hits = match search(&root, parsed, &cmd.filters, DEFAULT_LIMIT) {
-        Ok(h) => h,
+    let want = limit.unwrap_or(DEFAULT_LIMIT).max(1);
+    let page = match search_page(&root, parsed, &cmd.filters, offset, want) {
+        Ok(p) => p,
         Err(SearchError::NoIndex(p)) => {
             crate::index_hint::eprint_no_index(&p);
             return 2;
@@ -36,6 +48,7 @@ pub fn run(cmd: &Command, script: Option<&str>, save: Option<&str>) -> i32 {
             return 2;
         }
     };
+    let hits = page.hits;
 
     // WHY: persist RAW engine hits (not display clones) so --from last stays index-faithful.
     if save == Some("last") {
@@ -60,12 +73,19 @@ pub fn run(cmd: &Command, script: Option<&str>, save: Option<&str>) -> i32 {
     }
 
     let display: Vec<Hit> = hits.iter().map(|h| display_hit(h, script)).collect();
+    let has_more = page.offset.saturating_add(display.len()) < page.total;
 
     match cmd.format {
         Format::Json => {
             #[allow(clippy::expect_used)]
             {
-                let body = serde_json::json!({ "hits": display });
+                let body = serde_json::json!({
+                    "hits": display,
+                    "total": page.total,
+                    "offset": page.offset,
+                    "limit": page.limit,
+                    "has_more": has_more,
+                });
                 println!(
                     "{}",
                     serde_json::to_string_pretty(&body).expect("hits json")
@@ -86,7 +106,7 @@ pub fn run(cmd: &Command, script: Option<&str>, save: Option<&str>) -> i32 {
 }
 
 /// Clone a hit for display; t2s title/author/text when `--script s`. `line_id` untouched.
-fn display_hit(hit: &Hit, script: Option<&str>) -> Hit {
+pub(crate) fn display_hit(hit: &Hit, script: Option<&str>) -> Hit {
     if script != Some("s") {
         return hit.clone();
     }

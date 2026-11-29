@@ -186,7 +186,7 @@ mod tests {
     use std::path::{Path, PathBuf};
     use std::time::{SystemTime, UNIX_EPOCH};
 
-    use cbeta_core::{Action, Filters};
+    use cbeta_core::Action;
 
     use crate::env_paths::env_lock;
     use crate::lifecycle::lock::{newest_lock_tag, resolve_release};
@@ -194,27 +194,7 @@ mod tests {
     fn bare() -> CliOut {
         CliOut {
             action: Action::Fetch,
-            q: None,
-            json: false,
-            mode: None,
-            explain: false,
-            plain: false,
-            script: None,
-            filters: Filters::default(),
-            context: 0,
-            copy: false,
-            save: None,
-            from: None,
-            hit_index: None,
-            shell: None,
-            http: None,
-            release: None,
-            remote: false,
-            apply: false,
-            full: false,
-            dry_run: false,
-            default_tag: None,
-            scope: None,
+            ..CliOut::default()
         }
     }
 

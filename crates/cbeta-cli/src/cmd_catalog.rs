@@ -1,19 +1,29 @@
 //! `cbeta catalog` / `cbeta info` product handlers.
 
-use std::fs;
-use std::io::{BufRead, BufReader};
 use std::path::{Path, PathBuf};
 
 use cbeta_core::{CatalogEntry, Command, Filters, Format, IndexInfo};
-use cbeta_search::active_artifact;
+use cbeta_search::{active_artifact, CatalogIndex};
 
 use crate::env_paths::{corpus_root, index_root};
-use crate::scope_io::{read_json, CatalogRow, ScopeManifest};
+use crate::scope_io::{read_json, ScopeManifest};
 
+/// Paginated catalog command with optional `--script s`.
+///
 /// Exit 0 hits / 1 no match / 2 missing catalog or index meta.
-pub fn run_catalog(cmd: &Command) -> i32 {
+pub fn run_catalog_paged(
+    cmd: &Command,
+    offset: usize,
+    limit: Option<usize>,
+    script: Option<&str>,
+) -> i32 {
     match load_catalog_entries(&cmd.filters) {
-        Ok(entries) => {
+        Ok(all) => {
+            let slice = slice_catalog(all, offset, limit);
+            let entries: Vec<CatalogEntry> = slice
+                .iter()
+                .map(|e| display_catalog_entry(e, script))
+                .collect();
             if cmd.format == Format::Json {
                 #[allow(clippy::expect_used)]
                 {
@@ -40,6 +50,38 @@ pub fn run_catalog(cmd: &Command) -> i32 {
             eprintln!("{e}");
             2
         }
+    }
+}
+
+pub(crate) fn slice_catalog(
+    entries: Vec<CatalogEntry>,
+    offset: usize,
+    limit: Option<usize>,
+) -> Vec<CatalogEntry> {
+    if offset >= entries.len() {
+        return Vec::new();
+    }
+    let end = match limit {
+        Some(lim) if lim > 0 => offset.saturating_add(lim).min(entries.len()),
+        Some(_) => offset,
+        None => entries.len(),
+    };
+    entries[offset..end].to_vec()
+}
+
+pub(crate) fn display_catalog_entry(entry: &CatalogEntry, script: Option<&str>) -> CatalogEntry {
+    if script != Some("s") {
+        return entry.clone();
+    }
+    CatalogEntry {
+        work_id: entry.work_id.clone(),
+        title: cbeta_parse::t2s(&entry.title),
+        author: cbeta_parse::t2s(&entry.author),
+        dynasty: cbeta_parse::t2s(&entry.dynasty),
+        category: cbeta_parse::t2s(&entry.category),
+        work_type: entry.work_type.clone(),
+        cbeta_tag: entry.cbeta_tag.clone(),
+        scope_hash: entry.scope_hash.clone(),
     }
 }
 
@@ -122,43 +164,8 @@ pub(crate) fn load_info() -> Result<IndexInfo, String> {
 /// Load filtered catalog rows (shared by CLI `catalog` and MCP `cbeta_list_catalog`).
 pub(crate) fn load_catalog_entries(filters: &Filters) -> Result<Vec<CatalogEntry>, String> {
     let (path, tag, scope_hash) = resolve_catalog_path()?;
-    let rows = read_catalog_rows(&path)?;
-    let mut out = Vec::new();
-    for r in rows {
-        if !filters.works.is_empty() && !filters.works.iter().any(|w| w == &r.work_id) {
-            continue;
-        }
-        if !filters.authors.is_empty()
-            && !filters
-                .authors
-                .iter()
-                .any(|a| r.author.contains(a.as_str()))
-        {
-            continue;
-        }
-        if !filters.titles.is_empty()
-            && !filters.titles.iter().any(|t| r.title.contains(t.as_str()))
-        {
-            continue;
-        }
-        if !filters.types.is_empty() && !filters.types.iter().any(|t| t == &r.work_type) {
-            continue;
-        }
-        if !filters.canons.is_empty() && !filters.canons.iter().any(|c| c == &r.canon) {
-            continue;
-        }
-        out.push(CatalogEntry {
-            work_id: r.work_id,
-            title: r.title,
-            author: r.author,
-            dynasty: r.dynasty,
-            category: r.category,
-            work_type: r.work_type,
-            cbeta_tag: tag.clone(),
-            scope_hash: scope_hash.clone(),
-        });
-    }
-    Ok(out)
+    let index = CatalogIndex::load_from_jsonl(&path)?;
+    Ok(index.filter_entries(filters, &tag, &scope_hash))
 }
 
 fn resolve_catalog_path() -> Result<(PathBuf, String, String), String> {
@@ -224,27 +231,16 @@ fn tag_hash_from_art(art: &Path) -> Result<(String, String), String> {
     Ok(("2026R2".into(), String::new()))
 }
 
-fn read_catalog_rows(path: &Path) -> Result<Vec<CatalogRow>, String> {
-    let f = fs::File::open(path).map_err(|e| format!("open {}: {e}", path.display()))?;
-    let mut out = Vec::new();
-    for (i, line) in BufReader::new(f).lines().enumerate() {
-        let line = line.map_err(|e| format!("read {}: {e}", path.display()))?;
-        let t = line.trim();
-        if t.is_empty() {
-            continue;
-        }
-        let row: CatalogRow =
-            serde_json::from_str(t).map_err(|e| format!("catalog.jsonl line {}: {e}", i + 1))?;
-        out.push(row);
-    }
-    Ok(out)
-}
-
 #[cfg(test)]
 mod tests {
     use super::*;
     use crate::env_paths::env_lock;
     use cbeta_core::{Action, Filters, Format};
+    use std::fs;
+
+    fn run_catalog(cmd: &Command) -> i32 {
+        run_catalog_paged(cmd, 0, None, None)
+    }
 
     fn mini_corpus() -> PathBuf {
         PathBuf::from(env!("CARGO_MANIFEST_DIR")).join("tests/fixtures/mini")
@@ -429,12 +425,15 @@ mod tests {
         assert_eq!(run_catalog(&cmd), 0);
 
         let cat = corpus.join("scopes/ci-minimal/catalog.jsonl");
-        let rows = read_catalog_rows(&cat).unwrap();
-        assert!(!rows.is_empty());
+        let idx = CatalogIndex::load_from_jsonl(&cat).unwrap();
+        assert!(!idx.is_empty());
         let blank = temp_dir("blank-cat");
         let blank_cat = blank.join("c.jsonl");
         fs::write(&blank_cat, "\n\n").unwrap();
-        assert!(read_catalog_rows(&blank_cat).unwrap().is_empty());
+        assert!(CatalogIndex::load_from_jsonl(&blank_cat)
+            .unwrap()
+            .is_empty());
+        assert!(slice_catalog(vec![], 1, Some(10)).is_empty());
 
         std::env::remove_var("CBETA_CORPUS");
         std::env::remove_var("CBETA_INDEX");

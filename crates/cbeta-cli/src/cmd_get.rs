@@ -1,17 +1,31 @@
 //! `cbeta get` / `read` / `cite`: line lookup, context, juan listing, copy.
 
 use cbeta_core::{Action, Command, Format, Hit};
-use cbeta_search::{get_context, get_line, list_work_juan, Error as SearchError, GetContext};
+use cbeta_search::{
+    get_context, get_line, list_work_juan_page, Error as SearchError, GetContext, JuanPage,
+};
 
+use crate::cmd_search::display_hit;
 use crate::copy_fmt::format_copy_block;
 use crate::env_paths::index_root;
 
 /// Exit 0 found / 1 missing / 2 usage or index.
 pub fn run(cmd: &Command) -> i32 {
+    run_with_opts(cmd, None, 0, None, None)
+}
+
+/// Exit 0 found / 1 missing / 2 usage or index with display script and read paging.
+pub fn run_with_opts(
+    cmd: &Command,
+    script: Option<&str>,
+    offset: usize,
+    limit: Option<usize>,
+    start_line: Option<&str>,
+) -> i32 {
     match cmd.action {
-        Action::Get => run_get(cmd),
-        Action::Read => run_read(cmd),
-        Action::Cite => run_cite(cmd),
+        Action::Get => run_get(cmd, script),
+        Action::Read => run_read(cmd, script, offset, limit, start_line),
+        Action::Cite => run_cite(cmd, script),
         other => {
             eprintln!("cmd_get: unexpected action {other:?}");
             2
@@ -23,7 +37,17 @@ fn context_radius(cmd: &Command) -> u32 {
     cmd.context.unwrap_or(0)
 }
 
-fn run_get(cmd: &Command) -> i32 {
+fn display_context(got: &GetContext, script: Option<&str>) -> GetContext {
+    if script != Some("s") {
+        return got.clone();
+    }
+    GetContext {
+        hit: display_hit(&got.hit, script),
+        context: got.context.iter().map(|h| display_hit(h, script)).collect(),
+    }
+}
+
+fn run_get(cmd: &Command, script: Option<&str>) -> i32 {
     let Some(line_id) = cmd.q.as_deref() else {
         eprintln!("get requires a line_id");
         return 2;
@@ -50,12 +74,13 @@ fn run_get(cmd: &Command) -> i32 {
 
     match result {
         Ok(Some(got)) => {
+            let disp = display_context(&got, script);
             if cmd.copy {
-                println!("{}", format_copy_block(&got.hit));
+                println!("{}", format_copy_block(&disp.hit));
             } else if cmd.format == Format::Json {
-                print_get_json(&got, radius > 0);
+                print_get_json(&disp, radius > 0);
             } else {
-                print_get_tty(&got);
+                print_get_tty(&disp);
             }
             0
         }
@@ -86,7 +111,13 @@ fn ghost_not_found(line_id: &str) {
     }
 }
 
-fn run_read(cmd: &Command) -> i32 {
+fn run_read(
+    cmd: &Command,
+    script: Option<&str>,
+    offset: usize,
+    limit: Option<usize>,
+    start_line: Option<&str>,
+) -> i32 {
     let Some(work) = cmd.q.as_deref() else {
         eprintln!("read requires a work id (e.g. T0235)");
         return 2;
@@ -102,14 +133,15 @@ fn run_read(cmd: &Command) -> i32 {
             return 2;
         }
     };
-    match list_work_juan(&root, work, juan) {
-        Ok(hits) if hits.is_empty() => {
+    match list_work_juan_page(&root, work, juan, offset, limit, start_line) {
+        Ok(page) if page.hits.is_empty() && page.total == 0 => {
             eprintln!("no lines for {work} juan {juan}");
             1
         }
-        Ok(hits) => {
+        Ok(page) => {
+            let hits: Vec<Hit> = page.hits.iter().map(|h| display_hit(h, script)).collect();
             if cmd.format == Format::Json {
-                print_hits_json(&hits);
+                print_juan_page_json(&hits, &page);
             } else {
                 for h in &hits {
                     println!(
@@ -131,7 +163,7 @@ fn run_read(cmd: &Command) -> i32 {
     }
 }
 
-fn run_cite(cmd: &Command) -> i32 {
+fn run_cite(cmd: &Command, script: Option<&str>) -> i32 {
     let Some(line_id) = cmd.q.as_deref() else {
         eprintln!("cite requires a line_id");
         return 2;
@@ -145,10 +177,11 @@ fn run_cite(cmd: &Command) -> i32 {
     };
     match get_line(&root, line_id) {
         Ok(Some(hit)) => {
+            let disp = display_hit(&hit, script);
             if cmd.copy {
-                println!("{}", format_copy_block(&hit));
+                println!("{}", format_copy_block(&disp));
             } else {
-                println!("{}", hit.citation);
+                println!("{}", disp.citation);
             }
             0
         }
@@ -191,10 +224,17 @@ fn print_get_json(got: &GetContext, with_window: bool) {
     }
 }
 
-fn print_hits_json(hits: &[Hit]) {
+fn print_juan_page_json(hits: &[Hit], page: &JuanPage) {
     #[allow(clippy::expect_used)]
     {
-        let body = serde_json::json!({ "hits": hits });
+        let has_more = page.offset.saturating_add(hits.len()) < page.total;
+        let body = serde_json::json!({
+            "hits": hits,
+            "total": page.total,
+            "offset": page.offset,
+            "limit": page.limit,
+            "has_more": has_more,
+        });
         println!(
             "{}",
             serde_json::to_string_pretty(&body).expect("hits json")

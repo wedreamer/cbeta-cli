@@ -1,30 +1,33 @@
-//! HTTP serve: REST `/search` + MCP `/mcp` on one listener.
+//! HTTP serve: REST `/search`, `/healthz`, and MCP `/mcp` on one listener.
 
 use std::net::TcpListener;
 use std::sync::Arc;
 
-use axum::routing::post;
+use axum::routing::{get, post};
 use axum::Router;
-use cbeta_search::OpenIndex;
 use rmcp::transport::streamable_http_server::session::local::LocalSessionManager;
+use rmcp::transport::streamable_http_server::session::never::NeverSessionManager;
 use rmcp::transport::streamable_http_server::{StreamableHttpServerConfig, StreamableHttpService};
+use tokio::sync::Semaphore;
 use tokio_util::sync::CancellationToken;
 use tracing_subscriber::EnvFilter;
 
-use super::bind::{allowed_hosts_for, bind_listener, parse_http_addr};
-use super::rest::{post_search, RestState};
+use super::auth::bearer_auth;
+use super::bind::{bind_listener, merge_allowed_hosts, parse_http_addr};
+use super::config::ServeHttpConfig;
+use super::reload::IndexHolder;
+use super::rest::{get_healthz, post_search, RestState};
 use crate::env_paths::index_root;
 use crate::mcp::CbetaMcp;
 
-/// Run HTTP server until ctrl_c / SIGTERM. Returns process exit code.
-pub fn run_http(addr_raw: &str) -> i32 {
-    run_http_with_cancel(addr_raw, None)
-}
-
-fn run_http_with_cancel(addr_raw: &str, test_cancel: Option<CancellationToken>) -> i32 {
+/// Run HTTP server with explicit [`ServeHttpConfig`] until ctrl_c / SIGTERM (or `test_cancel`).
+pub(crate) fn run_http_with_config(
+    cfg: ServeHttpConfig,
+    test_cancel: Option<CancellationToken>,
+) -> i32 {
     init_stderr_tracing();
 
-    let addr = match parse_http_addr(addr_raw) {
+    let addr = match parse_http_addr(&cfg.addr) {
         Ok(a) => a,
         Err(e) => {
             eprintln!("{e}");
@@ -49,8 +52,8 @@ fn run_http_with_cancel(addr_raw: &str, test_cancel: Option<CancellationToken>) 
         }
     };
 
-    let index = open_index_once();
-    let hosts = allowed_hosts_for(local);
+    let holder = IndexHolder::from_root(index_root().ok());
+    let allowed_hosts = merge_allowed_hosts(local, &cfg.extra_allowed_hosts);
 
     let rt = match tokio::runtime::Builder::new_multi_thread()
         .enable_all()
@@ -73,7 +76,7 @@ fn run_http_with_cancel(addr_raw: &str, test_cancel: Option<CancellationToken>) 
                 signal_cancel.cancel();
             });
         }
-        serve_http(std_listener, index, hosts, cancel).await
+        serve_http(std_listener, holder, allowed_hosts, cfg, cancel).await
     }) {
         Ok(()) => 0,
         Err(e) => {
@@ -93,27 +96,12 @@ fn init_stderr_tracing() {
         .try_init();
 }
 
-fn open_index_once() -> Option<Arc<OpenIndex>> {
-    match index_root() {
-        Ok(root) => match OpenIndex::open(&root) {
-            Ok(idx) => Some(Arc::new(idx)),
-            Err(e) => {
-                eprintln!("index open deferred (POST /search → 503): {e}");
-                None
-            }
-        },
-        Err(e) => {
-            eprintln!("index root unavailable (POST /search → 503): {e}");
-            None
-        }
-    }
-}
-
 /// Serve until `cancel` is cancelled (production wires ctrl_c / SIGTERM).
 async fn serve_http(
     std_listener: TcpListener,
-    index: Option<Arc<OpenIndex>>,
-    allowed_hosts: Vec<String>,
+    holder: IndexHolder,
+    allowed_hosts: Option<Vec<String>>,
+    cfg: ServeHttpConfig,
     cancel: CancellationToken,
 ) -> Result<(), String> {
     let listener = tokio::net::TcpListener::from_std(std_listener)
@@ -124,21 +112,66 @@ async fn serve_http(
     // Announce only after the tokio listener owns the socket (tests connect on this line).
     eprintln!("listening on {local}");
 
-    let mcp_index = index.clone();
-    let mcp_config = StreamableHttpServerConfig::default()
-        .with_allowed_hosts(allowed_hosts)
-        .with_cancellation_token(cancel.clone());
-    let mcp_service = StreamableHttpService::new(
-        move || Ok(CbetaMcp::with_index(mcp_index.clone())),
-        Arc::new(LocalSessionManager::default()),
-        mcp_config,
-    );
+    let semaphore = Arc::new(Semaphore::new(cfg.max_concurrency));
+    let mcp_holder = holder.clone();
+    let mcp_sem = semaphore.clone();
+    let base_config = match allowed_hosts {
+        Some(hosts) => StreamableHttpServerConfig::default().with_allowed_hosts(hosts),
+        None => StreamableHttpServerConfig::default().disable_allowed_hosts(),
+    }
+    .with_cancellation_token(cancel.clone());
 
-    let rest_state = RestState { index };
-    let app = Router::new()
+    let rest_state = RestState {
+        holder,
+        semaphore: Some(semaphore),
+        max_concurrency: cfg.max_concurrency,
+    };
+
+    let mut protected = Router::new()
         .route("/search", post(post_search))
-        .with_state(rest_state)
-        .nest_service("/mcp", mcp_service);
+        .with_state(rest_state.clone());
+
+    if cfg.stateless {
+        let mcp_cfg = base_config
+            .with_legacy_session_mode(false)
+            .with_json_response(true);
+        let mcp_service = StreamableHttpService::new(
+            move || {
+                Ok(CbetaMcp::with_holder(
+                    mcp_holder.clone(),
+                    Some(mcp_sem.clone()),
+                ))
+            },
+            Arc::new(NeverSessionManager::default()),
+            mcp_cfg,
+        );
+        protected = protected.nest_service("/mcp", mcp_service);
+    } else {
+        let mut session_mgr = LocalSessionManager::default();
+        session_mgr.session_config.keep_alive = cfg.session_ttl;
+        let mcp_service = StreamableHttpService::new(
+            move || {
+                Ok(CbetaMcp::with_holder(
+                    mcp_holder.clone(),
+                    Some(mcp_sem.clone()),
+                ))
+            },
+            Arc::new(session_mgr),
+            base_config,
+        );
+        protected = protected.nest_service("/mcp", mcp_service);
+    }
+
+    if let Some(tok) = cfg.auth_token {
+        protected = protected.layer(axum::middleware::from_fn_with_state(
+            Some(Arc::new(tok)),
+            bearer_auth,
+        ));
+    }
+
+    let app = protected
+        .route("/healthz", get(get_healthz))
+        .with_state(rest_state);
 
     let shutdown = cancel.clone();
     let serve = axum::serve(listener, app).with_graceful_shutdown(async move {
@@ -176,8 +209,10 @@ mod tests {
     #![allow(clippy::unwrap_used, clippy::expect_used)]
 
     use super::*;
+    use crate::cmd_serve::bind::allowed_hosts_for;
     use crate::env_paths::env_lock;
     use cbeta_core::{Action, Command, Filters, Format};
+    use cbeta_search::OpenIndex;
     use std::io::{Read, Write};
     use std::net::TcpStream;
     use std::time::Duration;
@@ -228,41 +263,10 @@ mod tests {
 
     #[test]
     fn run_http_rejects_bare_port() {
-        assert_eq!(run_http("1873"), 2);
-    }
-
-    #[test]
-    fn open_index_once_none_without_index() {
-        let _g = env_lock();
-        let empty = temp_dir("noidx");
-        std::env::set_var("CBETA_INDEX", &empty);
-        assert!(open_index_once().is_none());
-        std::env::remove_var("CBETA_INDEX");
-        let _ = std::fs::remove_dir_all(&empty);
-    }
-
-    #[test]
-    fn open_index_once_some_with_mini() {
-        let _g = env_lock();
-        let corpus = mini_corpus();
-        let index = temp_dir("open-once");
-        std::env::set_var("CBETA_CORPUS", &corpus);
-        std::env::set_var("CBETA_INDEX", &index);
-        let build = Command {
-            action: Action::Build,
-            q: Some("ci-minimal".into()),
-            filters: Filters::default(),
-            format: Format::Plain,
-            explain: false,
-            parsed_query: None,
-            context: None,
-            copy: false,
-        };
-        assert_eq!(crate::cmd_build::run(&build, false), 0);
-        assert!(open_index_once().is_some());
-        std::env::remove_var("CBETA_CORPUS");
-        std::env::remove_var("CBETA_INDEX");
-        let _ = std::fs::remove_dir_all(&index);
+        assert_eq!(
+            run_http_with_config(ServeHttpConfig::from_addr("1873"), None),
+            2
+        );
     }
 
     #[test]
@@ -273,10 +277,10 @@ mod tests {
 
         let cancel = CancellationToken::new();
         let cancel_bg = cancel.clone();
-        let handle =
-            std::thread::spawn(move || run_http_with_cancel("127.0.0.1:0", Some(cancel_bg)));
+        let handle = std::thread::spawn(move || {
+            run_http_with_config(ServeHttpConfig::from_addr("127.0.0.1:0"), Some(cancel_bg))
+        });
 
-        // Give the server a moment to bind; then cancel.
         std::thread::sleep(Duration::from_millis(200));
         cancel.cancel();
         let code = handle.join().expect("join");
@@ -305,11 +309,16 @@ mod tests {
                 .enable_all()
                 .build()
                 .unwrap();
-            rt.block_on(serve_http(listener, None, hosts, cancel_bg))
-                .unwrap();
+            rt.block_on(serve_http(
+                listener,
+                IndexHolder::fixed(None),
+                Some(hosts),
+                ServeHttpConfig::from_addr("127.0.0.1:0"),
+                cancel_bg,
+            ))
+            .unwrap();
         });
 
-        // Wait until listening (brief spin).
         for _ in 0..50 {
             if TcpStream::connect(&addr).is_ok() {
                 break;
@@ -363,8 +372,14 @@ mod tests {
                 .enable_all()
                 .build()
                 .unwrap();
-            rt.block_on(serve_http(listener, Some(Arc::new(open)), hosts, cancel_bg))
-                .unwrap();
+            rt.block_on(serve_http(
+                listener,
+                IndexHolder::fixed(Some(Arc::new(open))),
+                Some(hosts),
+                ServeHttpConfig::from_addr("127.0.0.1:0"),
+                cancel_bg,
+            ))
+            .unwrap();
         });
 
         for _ in 0..50 {
@@ -381,6 +396,72 @@ mod tests {
 
         let (st, body) = http_post(&addr, r#"{"q":""}"#);
         assert!(st == 400 || st == 500, "{st} {body}");
+
+        cancel.cancel();
+        handle.join().unwrap();
+        std::env::remove_var("CBETA_CORPUS");
+        std::env::remove_var("CBETA_INDEX");
+        let _ = std::fs::remove_dir_all(&index);
+    }
+
+    #[test]
+    fn serve_http_stateless_auth_and_wildcard_host_mode() {
+        let _g = env_lock();
+        let corpus = mini_corpus();
+        let index = temp_dir("stateless");
+        std::env::set_var("CBETA_CORPUS", &corpus);
+        std::env::set_var("CBETA_INDEX", &index);
+        let build = Command {
+            action: Action::Build,
+            q: Some("ci-minimal".into()),
+            filters: Filters::default(),
+            format: Format::Plain,
+            explain: false,
+            parsed_query: None,
+            context: None,
+            copy: false,
+        };
+        assert_eq!(crate::cmd_build::run(&build, false), 0);
+
+        let cancel = CancellationToken::new();
+        let cancel_bg = cancel.clone();
+        let listener = TcpListener::bind("127.0.0.1:0").unwrap();
+        let local = listener.local_addr().unwrap();
+        drop(listener);
+        let bind_addr = format!("127.0.0.1:{}", local.port());
+        let cfg = ServeHttpConfig {
+            addr: bind_addr.clone(),
+            stateless: true,
+            session_ttl: Some(Duration::from_secs(60)),
+            extra_allowed_hosts: vec!["*".into()],
+            auth_token: Some("unit-tok".into()),
+            max_concurrency: 4,
+        };
+        let handle = std::thread::spawn(move || {
+            let _ = run_http_with_config(cfg, Some(cancel_bg));
+        });
+
+        for _ in 0..80 {
+            if TcpStream::connect(&bind_addr).is_ok() {
+                break;
+            }
+            std::thread::sleep(Duration::from_millis(20));
+        }
+
+        let (st_unauth, _) = http_post(&bind_addr, r#"{"q":"真性有为空"}"#);
+        assert_eq!(st_unauth, 401);
+
+        let mut stream = TcpStream::connect(&bind_addr).unwrap();
+        let payload = r#"{"q":"真性有为空"}"#;
+        let req = format!(
+            "POST /search HTTP/1.1\r\nHost: any.host\r\nAuthorization: Bearer unit-tok\r\nContent-Type: application/json\r\nContent-Length: {}\r\nConnection: close\r\n\r\n{payload}",
+            payload.len()
+        );
+        stream.write_all(req.as_bytes()).unwrap();
+        let mut raw = String::new();
+        stream.read_to_string(&mut raw).unwrap();
+        assert!(raw.starts_with("HTTP/1.1 200"));
+        assert!(raw.contains("T30n1578_p0268b21"));
 
         cancel.cancel();
         handle.join().unwrap();

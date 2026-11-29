@@ -102,6 +102,13 @@ fn main() {
             None => {}
         }
     }
+    if let Some(w) = out.within {
+        if let Some(pq) = parsed.as_mut() {
+            if pq.mode == "near" || pq.mode == "before" {
+                pq.within_chars = Some(w);
+            }
+        }
+    }
 
     let cmd = Command {
         action: out.action,
@@ -135,17 +142,32 @@ fn main() {
                 );
             }
         }
-        Action::Search => std::process::exit(cmd_search::run(
+        Action::Search => std::process::exit(cmd_search::run_paged(
             &cmd,
             out.script.as_deref(),
             out.save.as_deref(),
+            out.offset,
+            out.limit,
         )),
-        Action::Get | Action::Read | Action::Cite => std::process::exit(cmd_get::run(&cmd)),
-        Action::Catalog => std::process::exit(cmd_catalog::run_catalog(&cmd)),
+        Action::Get | Action::Read | Action::Cite => std::process::exit(cmd_get::run_with_opts(
+            &cmd,
+            out.script.as_deref(),
+            out.offset,
+            out.limit,
+            out.start_line.as_deref(),
+        )),
+        Action::Catalog => std::process::exit(cmd_catalog::run_catalog_paged(
+            &cmd,
+            out.offset,
+            out.limit,
+            out.script.as_deref(),
+        )),
         Action::Info => std::process::exit(cmd_catalog::run_info(&cmd)),
-        Action::Verify => std::process::exit(cmd_verify::run(&cmd)),
+        Action::Verify => {
+            std::process::exit(cmd_verify::run_with_script(&cmd, out.script.as_deref()))
+        }
         Action::Bench => std::process::exit(cmd_bench::run(&cmd)),
-        Action::Serve => std::process::exit(cmd_serve::run(out.http.as_deref())),
+        Action::Serve => std::process::exit(cmd_serve::run_with_opts(&out)),
         // Handled before Command construction; unreachable here.
         Action::Completion
         | Action::Fetch
@@ -250,27 +272,7 @@ mod tests {
     fn empty_out() -> CliOut {
         CliOut {
             action: Action::Search,
-            q: None,
-            json: false,
-            mode: None,
-            explain: false,
-            plain: false,
-            script: None,
-            filters: Filters::default(),
-            context: 0,
-            copy: false,
-            save: None,
-            from: None,
-            hit_index: None,
-            shell: None,
-            http: None,
-            release: None,
-            remote: false,
-            apply: false,
-            full: false,
-            dry_run: false,
-            default_tag: None,
-            scope: None,
+            ..CliOut::default()
         }
     }
 

@@ -384,3 +384,100 @@ fn search_three_question_marks_exit_2_max_two() {
         "stderr should cite max 2; got: {stderr}"
     );
 }
+
+#[test]
+fn search_space_separated_multiword_hits_b21() {
+    let (corpus, index) = built();
+    let out = run(&corpus, &index, &["search", "--json", "真性 如幻"]);
+    let stdout = stdout_utf8(&out);
+    assert_eq!(
+        out.status.code(),
+        Some(0),
+        "multiword space query; stderr={}",
+        String::from_utf8_lossy(&out.stderr)
+    );
+    let v: serde_json::Value = serde_json::from_str(&stdout).expect("json");
+    let hits = assert_hits_doc(&v, &stdout);
+    assert!(
+        hits.iter().any(|h| h["line_id"] == "T30n1578_p0268b21"),
+        "expected b21; got {stdout}"
+    );
+}
+
+#[test]
+fn search_wildcard_strict_single_char_misses_zero_gap() {
+    let (corpus, index) = built();
+    // 如幻緣?故 has 1 char 生 between 緣 and 故 → hits b21.
+    let hit_out = run(&corpus, &index, &["search", "--json", "如幻緣?故"]);
+    assert_eq!(hit_out.status.code(), Some(0));
+    let hv: serde_json::Value = serde_json::from_str(&stdout_utf8(&hit_out)).expect("json");
+    let hits = assert_hits_doc(&hv, &stdout_utf8(&hit_out));
+    assert_eq!(hits[0]["line_id"], "T30n1578_p0268b21");
+
+    // 如幻?故 requires 1 char between 幻 and 故, NOT 0 chars (text is 如幻緣生故 = 1 char 緣 → should hit!).
+    // Wait: text has 緣生 (2 chars) between 幻 and 故 → so 如幻?故 MUST miss (exit 1)!
+    let miss_out = run(&corpus, &index, &["search", "--json", "如幻?故"]);
+    assert_eq!(
+        miss_out.status.code(),
+        Some(1),
+        "wildcard `?` must require strictly 1 char (如幻緣生故 has 2 chars between 幻 and 故); stdout={}",
+        stdout_utf8(&miss_out)
+    );
+}
+
+#[test]
+fn search_filter_pushdown_and_paging_within() {
+    let (corpus, index) = built();
+    // "真性有為空如幻緣生故": "真性"(0..2) .. "緣生"(7..9) → covering span = 9.
+    let out = run(
+        &corpus,
+        &index,
+        &[
+            "search",
+            "--json",
+            "--work",
+            "T1578",
+            "--type",
+            "lun",
+            "--category",
+            "中观",
+            "--limit",
+            "1",
+            "--offset",
+            "0",
+            "--within",
+            "9",
+            "真性+缘生",
+        ],
+    );
+    let stdout = stdout_utf8(&out);
+    assert_eq!(
+        out.status.code(),
+        Some(0),
+        "pushdown + paging + within; stderr={}",
+        String::from_utf8_lossy(&out.stderr)
+    );
+    let v: serde_json::Value = serde_json::from_str(&stdout).expect("json");
+    let hits = assert_hits_doc(&v, &stdout);
+    assert_eq!(hits.len(), 1);
+    assert_eq!(hits[0]["line_id"], "T30n1578_p0268b21");
+
+    let tight = run(
+        &corpus,
+        &index,
+        &[
+            "search",
+            "--json",
+            "--work",
+            "T1578",
+            "--within",
+            "8",
+            "真性+缘生",
+        ],
+    );
+    assert_eq!(
+        tight.status.code(),
+        Some(1),
+        "within=8 must reject 9-char span"
+    );
+}

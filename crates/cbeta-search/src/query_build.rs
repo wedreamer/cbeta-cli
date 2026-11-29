@@ -3,17 +3,46 @@
 use cbeta_core::ParsedQuery;
 use cbeta_index::LineSchema;
 use cbeta_parse::{normalize_query, GaijiMap};
-use tantivy::query::{BooleanQuery, Occur, PhraseQuery, Query, TermQuery};
+use tantivy::query::{
+    BooleanQuery, ConstScoreQuery, Occur, PhraseQuery, Query, TermQuery, TermSetQuery,
+};
 use tantivy::schema::{IndexRecordOption, Term};
 
 use crate::error::Result;
+use crate::wildcard::{build_wildcard_query, compile_wildcard};
 
-/// Build a Tantivy query. near/before = Boolean AND of terms (no char-span confirm in P0).
+/// Build a Tantivy query. near/before = Boolean AND of 2-grams; char-span confirm lives in `span`.
 pub fn build_query(
     parsed: &ParsedQuery,
     fields: &LineSchema,
     gaiji: &GaijiMap,
 ) -> Result<Box<dyn Query>> {
+    if parsed.mode == "wildcard" {
+        let raw_pat = parsed
+            .terms
+            .first()
+            .map(String::as_str)
+            .unwrap_or(&parsed.raw);
+        let pat = compile_wildcard(raw_pat, gaiji);
+        let wq = build_wildcard_query(&pat, fields);
+        let excluded: Vec<String> = parsed
+            .excluded
+            .iter()
+            .map(|t| normalize_query(t, gaiji))
+            .filter(|t| !t.is_empty())
+            .collect();
+        return if excluded.is_empty() {
+            Ok(wq)
+        } else {
+            Ok(boolean_with_excluded(
+                vec![wq],
+                Occur::Must,
+                &excluded,
+                fields,
+            ))
+        };
+    }
+
     let norms: Vec<String> = parsed
         .terms
         .iter()
@@ -31,12 +60,25 @@ pub fn build_query(
         return Ok(term_or_phrase(&raw, fields));
     }
     match parsed.mode.as_str() {
-        "keyword" | "wildcard" | "phrase" => {
-            if excluded.is_empty() {
+        "keyword" => {
+            if norms.len() == 1 && excluded.is_empty() {
                 Ok(term_or_phrase(&norms[0], fields))
             } else {
                 Ok(boolean_with_excluded(
                     norms.iter().map(|t| term_or_phrase(t, fields)).collect(),
+                    Occur::Must,
+                    &excluded,
+                    fields,
+                ))
+            }
+        }
+        "phrase" => {
+            let joined = norms.concat();
+            if excluded.is_empty() {
+                Ok(term_or_phrase(&joined, fields))
+            } else {
+                Ok(boolean_with_excluded(
+                    vec![term_or_phrase(&joined, fields)],
                     Occur::Must,
                     &excluded,
                     fields,
@@ -68,6 +110,58 @@ pub fn build_query(
     }
 }
 
+/// Push `work_id` and `juan` filters into Tantivy using zero-score Must clauses
+/// so filter matching happens before TopDocs cut without altering BM25 scores.
+pub(crate) fn wrap_with_filters(
+    base: Box<dyn Query>,
+    fields: &LineSchema,
+    work_ids: Option<&[String]>,
+    juans: &[u32],
+) -> Box<dyn Query> {
+    let mut clauses: Vec<(Occur, Box<dyn Query>)> = Vec::with_capacity(3);
+    let mut has_filter = false;
+
+    if let Some(works) = work_ids {
+        if !works.is_empty() {
+            has_filter = true;
+            let q: Box<dyn Query> = if works.len() == 1 {
+                Box::new(TermQuery::new(
+                    Term::from_field_text(fields.work_id, &works[0]),
+                    IndexRecordOption::Basic,
+                ))
+            } else {
+                let terms = works
+                    .iter()
+                    .map(|w| Term::from_field_text(fields.work_id, w));
+                Box::new(TermSetQuery::new(terms))
+            };
+            clauses.push((Occur::Must, Box::new(ConstScoreQuery::new(q, 0.0))));
+        }
+    }
+
+    if !juans.is_empty() {
+        has_filter = true;
+        let q: Box<dyn Query> = if juans.len() == 1 {
+            Box::new(TermQuery::new(
+                Term::from_field_u64(fields.juan, u64::from(juans[0])),
+                IndexRecordOption::Basic,
+            ))
+        } else {
+            let terms = juans
+                .iter()
+                .map(|j| Term::from_field_u64(fields.juan, u64::from(*j)));
+            Box::new(TermSetQuery::new(terms))
+        };
+        clauses.push((Occur::Must, Box::new(ConstScoreQuery::new(q, 0.0))));
+    }
+
+    if !has_filter {
+        return base;
+    }
+    clauses.insert(0, (Occur::Must, base));
+    Box::new(BooleanQuery::new(clauses))
+}
+
 fn boolean_with_excluded(
     positives: Vec<Box<dyn Query>>,
     positive_occur: Occur,
@@ -86,7 +180,8 @@ fn boolean_with_excluded(
     Box::new(BooleanQuery::new(clauses))
 }
 
-fn term_or_phrase(norm: &str, fields: &LineSchema) -> Box<dyn Query> {
+/// Build an exact unigram or consecutive unigram phrase query for `norm`.
+pub(crate) fn term_or_phrase(norm: &str, fields: &LineSchema) -> Box<dyn Query> {
     let chars: Vec<char> = norm.chars().collect();
     if chars.is_empty() {
         let term = Term::from_field_text(fields.text_norm, "");
@@ -239,5 +334,28 @@ mod tests {
         let mut q = pq("空-外", "keyword", vec!["空"], None, None);
         q.excluded = vec!["外".into()];
         let _ = build_query(&q, &fields(), &GaijiMap::default()).unwrap();
+
+        let mut kw_multi = pq("般若 波罗蜜", "keyword", vec!["般若", "波罗蜜"], None, None);
+        let _ = build_query(&kw_multi, &fields(), &GaijiMap::default()).unwrap();
+        kw_multi.excluded = vec!["外".into()];
+        let _ = build_query(&kw_multi, &fields(), &GaijiMap::default()).unwrap();
+
+        let mut phr = pq("真性有為", "phrase", vec!["真性", "有為"], None, None);
+        let _ = build_query(&phr, &fields(), &GaijiMap::default()).unwrap();
+        phr.excluded = vec!["外".into()];
+        let _ = build_query(&phr, &fields(), &GaijiMap::default()).unwrap();
+
+        let mut wc = pq("莲?色", "wildcard", vec!["莲?色"], None, Some(true));
+        let _ = build_query(&wc, &fields(), &GaijiMap::default()).unwrap();
+        wc.excluded = vec!["青".into()];
+        let _ = build_query(&wc, &fields(), &GaijiMap::default()).unwrap();
+
+        let f = fields();
+        let base = term_or_phrase("空", &f);
+        let _ = wrap_with_filters(base, &f, Some(&["T0235".into()]), &[1]);
+        let base2 = term_or_phrase("空", &f);
+        let _ = wrap_with_filters(base2, &f, Some(&["T0235".into(), "T1578".into()]), &[1, 2]);
+        let base3 = term_or_phrase("空", &f);
+        let _ = wrap_with_filters(base3, &f, None, &[]);
     }
 }

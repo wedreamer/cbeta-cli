@@ -1,44 +1,53 @@
 //! Five MCP tools mapped onto the same library paths as the CLI handlers.
 //!
-//! Results return as JSON text on the MCP channel. Never write product output
-//! with `println!` — stdout is reserved for JSON-RPC.
+//! Results return as compact JSON text on the MCP channel. Never write product
+//! output with `println!` — stdout is reserved for JSON-RPC.
 
 use std::sync::Arc;
+use std::time::{Duration, Instant};
 
 use cbeta_search::OpenIndex;
 use rmcp::{
     handler::server::{router::tool::ToolRouter, wrapper::Parameters},
-    model::{CallToolResult, ContentBlock, ServerCapabilities, ServerInfo},
-    schemars, tool, tool_handler, tool_router, ErrorData as McpError, ServerHandler,
+    model::{CallToolResult, ServerCapabilities, ServerInfo},
+    tool, tool_handler, tool_router, ErrorData as McpError, ServerHandler,
 };
-use serde::Deserialize;
+use tokio::sync::Semaphore;
 
+use super::dto::{outcome_to_result, MCP_INSTRUCTIONS};
+pub use super::dto::{CatalogArgs, EmptyArgs, GetPassageArgs, SearchArgs, VerifyArgs};
 use super::handlers;
+use crate::cmd_serve::reload::IndexHolder;
 use crate::env_paths::index_root;
 
-/// MCP server holding the generated tool router and optional shared index.
+const SLOW_TOOL_MS: u128 = 200;
+
+/// MCP server holding the generated tool router, hot-reloading index holder, and concurrency gate.
 #[derive(Debug, Clone)]
 pub struct CbetaMcp {
     tool_router: ToolRouter<Self>,
-    /// Opened once at serve start when available; handlers reuse without Mutex.
-    index: Option<Arc<OpenIndex>>,
+    holder: IndexHolder,
+    semaphore: Option<Arc<Semaphore>>,
 }
 
 impl CbetaMcp {
     /// Build a server with the five product tools; open index if present.
     pub fn new() -> Self {
-        let index = index_root()
-            .ok()
-            .and_then(|r| OpenIndex::open(&r).ok())
-            .map(Arc::new);
-        Self::with_index(index)
+        Self::with_holder(IndexHolder::from_root(index_root().ok()), None)
     }
 
-    /// Build with a pre-opened index (HTTP path shares one `OpenIndex`).
+    /// Build with a fixed pre-opened index (unit tests / simple embed).
+    #[allow(dead_code)]
     pub fn with_index(index: Option<Arc<OpenIndex>>) -> Self {
+        Self::with_holder(IndexHolder::fixed(index), None)
+    }
+
+    /// Build with shared hot-reloading `IndexHolder` and optional concurrency semaphore.
+    pub fn with_holder(holder: IndexHolder, semaphore: Option<Arc<Semaphore>>) -> Self {
         Self {
             tool_router: Self::tool_router(),
-            index,
+            holder,
+            semaphore,
         }
     }
 }
@@ -49,143 +58,92 @@ impl Default for CbetaMcp {
     }
 }
 
-/// `cbeta_search` arguments: CLI `q` twin via `clauses`/`mode`, plus filter flags.
-#[derive(Debug, Deserialize, schemars::JsonSchema)]
-pub struct SearchArgs {
-    /// Free-text query (CLI positional `q`). Ignored when `clauses` is non-empty.
-    #[serde(default)]
-    pub q: Option<String>,
-    /// Mode override (`keyword` / `phrase` / `near` / `before`).
-    #[serde(default)]
-    pub mode: Option<String>,
-    /// Structured terms (agent twin of DSL `q`); no CLI `--clauses` flag.
-    #[serde(default)]
-    pub clauses: Option<Vec<String>>,
-    #[serde(default)]
-    pub work: Option<Vec<String>>,
-    #[serde(default)]
-    pub author: Option<Vec<String>>,
-    #[serde(default)]
-    pub canon: Option<String>,
-    #[serde(default, rename = "type")]
-    pub types: Option<Vec<String>>,
-    #[serde(default)]
-    pub title: Option<Vec<String>>,
+impl CbetaMcp {
+    async fn run_blocking<F>(
+        &self,
+        tool_name: &'static str,
+        f: F,
+    ) -> Result<CallToolResult, McpError>
+    where
+        F: FnOnce(Option<Arc<OpenIndex>>) -> Result<serde_json::Value, String> + Send + 'static,
+    {
+        let _permit = match self.semaphore.as_ref() {
+            Some(sem) => Some(
+                sem.clone()
+                    .acquire_owned()
+                    .await
+                    .map_err(|e| McpError::internal_error(e.to_string(), None))?,
+            ),
+            None => None,
+        };
+        let index = self.holder.get();
+        let t0 = Instant::now();
+        let outcome = tokio::task::spawn_blocking(move || f(index))
+            .await
+            .map_err(|e| McpError::internal_error(e.to_string(), None))?;
+        log_tool_latency(tool_name, t0.elapsed(), outcome.is_ok());
+        Ok(outcome_to_result(outcome))
+    }
 }
-
-/// `cbeta_verify_quote` arguments.
-#[derive(Debug, Deserialize, schemars::JsonSchema)]
-pub struct VerifyArgs {
-    /// Quote text (CLI `verify <text>` / field `q`).
-    pub q: String,
-}
-
-/// `cbeta_get_passage` arguments: one tool for get/read/cite.
-#[derive(Debug, Deserialize, schemars::JsonSchema)]
-pub struct GetPassageArgs {
-    /// Action: `get` (default), `read`, or `cite`.
-    #[serde(default = "default_get_action")]
-    pub action: String,
-    /// Target `line_id` for get/cite.
-    #[serde(default)]
-    pub line_id: Option<String>,
-    /// Neighbor radius (CLI `-C` / `--context`).
-    #[serde(default)]
-    pub context: Option<u32>,
-    /// Work id for `read` (CLI `read <work>`).
-    #[serde(default)]
-    pub work: Option<String>,
-    /// Juan for `read` (CLI `--juan`).
-    #[serde(default)]
-    pub juan: Option<u32>,
-}
-
-fn default_get_action() -> String {
-    "get".into()
-}
-
-/// `cbeta_list_catalog` filter args (same names as CLI flags).
-#[derive(Debug, Default, Deserialize, schemars::JsonSchema)]
-pub struct CatalogArgs {
-    #[serde(default)]
-    pub work: Option<Vec<String>>,
-    #[serde(default)]
-    pub author: Option<Vec<String>>,
-    #[serde(default)]
-    pub canon: Option<String>,
-    #[serde(default, rename = "type")]
-    pub types: Option<Vec<String>>,
-    #[serde(default)]
-    pub title: Option<Vec<String>>,
-}
-
-/// Empty object for tools with no parameters.
-#[derive(Debug, Default, Deserialize, schemars::JsonSchema)]
-pub struct EmptyArgs {}
 
 #[tool_router]
 impl CbetaMcp {
-    /// Full-text / DSL search over the local index.
+    /// Full-text / DSL / proximity / wildcard search over the CBETA index.
     #[tool(
         name = "cbeta_search",
-        description = "Search CBETA index (keyword/phrase/near). clauses is the structured twin of CLI q."
+        description = "Search CBETA index (keyword/phrase/near/before/wildcard `?`). Supports Simplified or Traditional input, filters (work/author/title/type/category/dynasty/canon/juan), within_chars, limit (default 20), offset, and script='s'."
     )]
     async fn cbeta_search(
         &self,
         Parameters(args): Parameters<SearchArgs>,
     ) -> Result<CallToolResult, McpError> {
-        let index = self.index.clone();
-        let outcome = tokio::task::spawn_blocking(move || handlers::run_search(args, index))
+        self.run_blocking("cbeta_search", move |idx| handlers::run_search(args, idx))
             .await
-            .map_err(|e| McpError::internal_error(e.to_string(), None))?;
-        Ok(outcome_to_result(outcome))
     }
 
     /// Check whether pasted text is original CBETA wording.
     #[tool(
         name = "cbeta_verify_quote",
-        description = "Verify a quote against the index (is_original / exact_hit / similar)."
+        description = "Verify whether a quote is original CBETA text (exact line, in-line substring, or cross-line continuous passage). Returns is_original, exact_hit, matched_lines, and ranked similar candidates when modified."
     )]
     async fn cbeta_verify_quote(
         &self,
         Parameters(args): Parameters<VerifyArgs>,
     ) -> Result<CallToolResult, McpError> {
-        let index = self.index.clone();
-        let outcome = tokio::task::spawn_blocking(move || handlers::run_verify(args.q, index))
-            .await
-            .map_err(|e| McpError::internal_error(e.to_string(), None))?;
-        Ok(outcome_to_result(outcome))
+        self.run_blocking("cbeta_verify_quote", move |idx| {
+            handlers::run_verify(args, idx)
+        })
+        .await
     }
 
-    /// Fetch a line, neighbors, juan listing, or citation.
+    /// Fetch a line, neighbors, paginated juan listing, or citation.
     #[tool(
         name = "cbeta_get_passage",
-        description = "get/read/cite passage by line_id or work+juan (one tool, action enum)."
+        description = "Fetch passage by line_id (`action='get'` with optional `context` radius <=50), `action='cite'`, or paginated `action='read'` (`work` + `juan`, default limit 100, optional `offset`/`start_line_id`)."
     )]
     async fn cbeta_get_passage(
         &self,
         Parameters(args): Parameters<GetPassageArgs>,
     ) -> Result<CallToolResult, McpError> {
-        let index = self.index.clone();
-        let outcome = tokio::task::spawn_blocking(move || handlers::run_get_passage(args, index))
-            .await
-            .map_err(|e| McpError::internal_error(e.to_string(), None))?;
-        Ok(outcome_to_result(outcome))
+        self.run_blocking("cbeta_get_passage", move |idx| {
+            handlers::run_get_passage(args, idx)
+        })
+        .await
     }
 
-    /// Browse catalog metadata with the same filters as CLI `catalog`.
+    /// Browse catalog metadata with filters and pagination.
     #[tool(
         name = "cbeta_list_catalog",
-        description = "List catalog entries (filters: work, author, canon, type, title)."
+        description = "List CBETA catalog entries (script-agnostic filters: work, author, canon, type [jing|lun|lv|shu|other], title, category, dynasty). Paginated via limit (default 100) and offset."
     )]
     async fn cbeta_list_catalog(
         &self,
         Parameters(args): Parameters<CatalogArgs>,
     ) -> Result<CallToolResult, McpError> {
-        let outcome = tokio::task::spawn_blocking(move || handlers::run_catalog(args))
-            .await
-            .map_err(|e| McpError::internal_error(e.to_string(), None))?;
-        Ok(outcome_to_result(outcome))
+        self.run_blocking("cbeta_list_catalog", move |idx| {
+            handlers::run_catalog(args, idx)
+        })
+        .await
     }
 
     /// Show active index / build info (CLI `info`).
@@ -197,10 +155,8 @@ impl CbetaMcp {
         &self,
         Parameters(_args): Parameters<EmptyArgs>,
     ) -> Result<CallToolResult, McpError> {
-        let outcome = tokio::task::spawn_blocking(handlers::run_info)
+        self.run_blocking("cbeta_index_info", handlers::run_info)
             .await
-            .map_err(|e| McpError::internal_error(e.to_string(), None))?;
-        Ok(outcome_to_result(outcome))
     }
 }
 
@@ -208,17 +164,16 @@ impl CbetaMcp {
 impl ServerHandler for CbetaMcp {
     fn get_info(&self) -> ServerInfo {
         ServerInfo::new(ServerCapabilities::builder().enable_tools().build())
-            .with_instructions("CBETA offline search MCP (cbeta serve). Five tools only.")
+            .with_instructions(MCP_INSTRUCTIONS)
     }
 }
 
-fn outcome_to_result(outcome: Result<serde_json::Value, String>) -> CallToolResult {
-    match outcome {
-        Ok(v) => {
-            let text = serde_json::to_string_pretty(&v).unwrap_or_else(|_| v.to_string());
-            CallToolResult::success(vec![ContentBlock::text(text)])
-        }
-        Err(msg) => CallToolResult::error(vec![ContentBlock::text(msg)]),
+fn log_tool_latency(tool: &str, elapsed: Duration, ok: bool) {
+    let ms = elapsed.as_millis();
+    if ms >= SLOW_TOOL_MS {
+        tracing::warn!(tool, elapsed_ms = ms, ok, "slow mcp tool call");
+    } else {
+        tracing::info!(tool, elapsed_ms = ms, ok, "mcp tool call");
     }
 }
 
@@ -269,29 +224,29 @@ mod tests {
     fn new_default_and_server_info() {
         let a = CbetaMcp::new();
         let b = CbetaMcp::default();
-        let _ = (
-            a.tool_router.list_all().len(),
-            b.tool_router.list_all().len(),
-        );
+        assert_eq!(a.tool_router.list_all().len(), 5);
+        assert_eq!(b.tool_router.list_all().len(), 5);
         let info = CbetaMcp::new().get_info();
         let text = format!("{info:?}");
-        assert!(
-            text.contains("tools") || text.contains("CBETA") || text.contains("instructions"),
-            "server info={text}"
-        );
+        assert!(text.contains("CBETA") || text.contains("tools"));
     }
 
     #[test]
-    fn outcome_to_result_ok_and_err() {
-        let ok = outcome_to_result(Ok(json!({"hits": []})));
+    fn outcome_to_result_ok_and_err_compact_json() {
+        let ok = outcome_to_result(Ok(json!({"hits": [1, 2]})));
         assert!(!ok.is_error.unwrap_or(true));
+        let txt = ok.content[0].as_text().unwrap().text.as_str();
+        assert!(
+            !txt.contains('\n'),
+            "MCP output must be compact JSON: {txt}"
+        );
         let err = outcome_to_result(Err("boom".into()));
         assert!(err.is_error.unwrap_or(false));
     }
 
     #[test]
     fn default_get_action_is_get() {
-        assert_eq!(default_get_action(), "get");
+        assert_eq!(super::super::dto::default_get_action(), "get");
     }
 
     #[test]
@@ -300,7 +255,10 @@ mod tests {
         let corpus = mini_corpus();
         let index = temp_dir("tools");
         build_mini(&corpus, &index);
-        let mcp = CbetaMcp::new();
+        let mcp = CbetaMcp::with_holder(
+            IndexHolder::from_root(Some(index.clone())),
+            Some(Arc::new(Semaphore::new(4))),
+        );
         let rt = tokio::runtime::Builder::new_current_thread()
             .enable_all()
             .build()
@@ -309,13 +267,7 @@ mod tests {
             let search = mcp
                 .cbeta_search(Parameters(SearchArgs {
                     q: Some("真性有为空".into()),
-                    mode: None,
-                    clauses: None,
-                    work: None,
-                    author: None,
-                    canon: None,
-                    types: None,
-                    title: None,
+                    ..SearchArgs::default()
                 }))
                 .await
                 .unwrap();
@@ -324,6 +276,7 @@ mod tests {
             let verify = mcp
                 .cbeta_verify_quote(Parameters(VerifyArgs {
                     q: "真性有為空，如幻緣生故".into(),
+                    ..VerifyArgs::default()
                 }))
                 .await
                 .unwrap();
@@ -334,8 +287,7 @@ mod tests {
                     action: "get".into(),
                     line_id: Some("T30n1578_p0268b21".into()),
                     context: Some(1),
-                    work: None,
-                    juan: None,
+                    ..GetPassageArgs::default()
                 }))
                 .await
                 .unwrap();
@@ -344,10 +296,8 @@ mod tests {
             let catalog = mcp
                 .cbeta_list_catalog(Parameters(CatalogArgs {
                     work: Some(vec!["T1578".into()]),
-                    author: None,
                     canon: Some("T".into()),
-                    types: None,
-                    title: None,
+                    ..CatalogArgs::default()
                 }))
                 .await
                 .unwrap();
@@ -360,16 +310,7 @@ mod tests {
             assert!(!info.is_error.unwrap_or(true));
 
             let bad = mcp
-                .cbeta_search(Parameters(SearchArgs {
-                    q: None,
-                    mode: None,
-                    clauses: None,
-                    work: None,
-                    author: None,
-                    canon: None,
-                    types: None,
-                    title: None,
-                }))
+                .cbeta_search(Parameters(SearchArgs::default()))
                 .await
                 .unwrap();
             assert!(bad.is_error.unwrap_or(false));

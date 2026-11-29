@@ -1,12 +1,18 @@
 //! `cbeta verify <quote>`: original-text check + similar lines.
 
 use cbeta_core::{Command, Format, VerifyReport};
-use cbeta_search::{verify, Error as SearchError};
+use cbeta_search::{verify_with_filters, Error as SearchError};
 
+use crate::cmd_search::display_hit;
 use crate::env_paths::index_root;
 
 /// Exit 0 on success (original or not); 2 no index / usage.
 pub fn run(cmd: &Command) -> i32 {
+    run_with_script(cmd, None)
+}
+
+/// Exit 0 on success (original or not) with optional `--script s`.
+pub fn run_with_script(cmd: &Command, script: Option<&str>) -> i32 {
     let Some(quote) = cmd.q.as_deref() else {
         eprintln!("verify requires a quote");
         return 2;
@@ -18,9 +24,10 @@ pub fn run(cmd: &Command) -> i32 {
             return 2;
         }
     };
-    match verify(&root, quote) {
+    match verify_with_filters(&root, quote, &cmd.filters) {
         Ok(report) => {
-            emit(cmd, &report);
+            let disp = display_report(&report, script);
+            emit(cmd, &disp);
             0
         }
         Err(SearchError::NoIndex(p)) => {
@@ -31,6 +38,26 @@ pub fn run(cmd: &Command) -> i32 {
             eprintln!("{e}");
             2
         }
+    }
+}
+
+pub(crate) fn display_report(report: &VerifyReport, script: Option<&str>) -> VerifyReport {
+    if script != Some("s") {
+        return report.clone();
+    }
+    VerifyReport {
+        is_original: report.is_original,
+        exact_hit: report.exact_hit.as_ref().map(|h| display_hit(h, script)),
+        similar: report
+            .similar
+            .iter()
+            .map(|h| display_hit(h, script))
+            .collect(),
+        matched_lines: report
+            .matched_lines
+            .iter()
+            .map(|h| display_hit(h, script))
+            .collect(),
     }
 }
 
@@ -60,6 +87,11 @@ fn print_human(report: &VerifyReport) {
                 h.line_id, h.title, h.author, h.juan, h.text_raw
             );
             println!("{}", h.citation);
+        }
+        if report.matched_lines.len() > 1 {
+            for h in &report.matched_lines[1..] {
+                println!("  + {}  {}", h.line_id, h.text_raw);
+            }
         }
         return;
     }
@@ -183,6 +215,35 @@ mod tests {
             cmd.q = Some("真性有为空，缘生故如幻，无为无起灭，不实若空华。".into());
             cmd.format = Format::Plain;
             assert_eq!(run(&cmd), 0);
+        });
+    }
+
+    #[test]
+    fn run_with_script_multiline_and_no_match_tty() {
+        with_index(|| {
+            let mut cmd = Command {
+                action: Action::Verify,
+                q: Some("如幻緣生故，無為無有實".into()),
+                filters: Filters::default(),
+                format: Format::Tty,
+                explain: false,
+                parsed_query: None,
+                context: None,
+                copy: false,
+            };
+            assert_eq!(run_with_script(&cmd, Some("s")), 0);
+
+            cmd.q = Some("不存在之冷僻文句甲乙丙丁".into());
+            assert_eq!(run_with_script(&cmd, Some("s")), 0);
+
+            let empty_report = VerifyReport {
+                is_original: false,
+                exact_hit: None,
+                similar: vec![],
+                matched_lines: vec![],
+            };
+            let converted = display_report(&empty_report, Some("s"));
+            assert!(!converted.is_original);
         });
     }
 }

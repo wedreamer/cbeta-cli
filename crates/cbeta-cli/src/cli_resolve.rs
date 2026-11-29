@@ -5,6 +5,7 @@ use cbeta_core::{Action, Filters, Format};
 use crate::cli_args::{Cli, Cmds};
 
 /// Resolved clap values before `parse_query` / product dispatch.
+#[derive(Default)]
 pub struct CliOut {
     pub action: Action,
     pub q: Option<String>,
@@ -26,10 +27,28 @@ pub struct CliOut {
     pub from: Option<String>,
     /// `--index` 1-based hit rank within a saved session.
     pub hit_index: Option<u32>,
+    /// `--limit` page cap (search/catalog/read).
+    pub limit: Option<usize>,
+    /// `--offset` 0-based page offset.
+    pub offset: usize,
+    /// `--within` proximity character window override.
+    pub within: Option<u32>,
+    /// `read --start-line` cursor.
+    pub start_line: Option<String>,
     /// Target shell for [`Action::Completion`]; kept here so cbeta-core stays clap-free.
     pub shell: Option<clap_complete::Shell>,
     /// `serve --http ADDR`; None means stdio MCP.
     pub http: Option<String>,
+    /// `serve --stateless`.
+    pub stateless: bool,
+    /// `serve --session-ttl`.
+    pub session_ttl: Option<u64>,
+    /// `serve --allowed-host`.
+    pub allowed_hosts: Vec<String>,
+    /// `serve --auth-token`.
+    pub auth_token: Option<String>,
+    /// `serve --max-concurrency`.
+    pub max_concurrency: Option<usize>,
     /// `fetch --release` / concrete release tag string.
     pub release: Option<String>,
     /// `releases --remote`.
@@ -46,58 +65,39 @@ pub struct CliOut {
     pub scope: Option<String>,
 }
 
-fn merge_filters(
-    canon: Option<String>,
-    authors: Vec<String>,
-    types: Vec<String>,
-    works: Vec<String>,
-    titles: Vec<String>,
-) -> Filters {
+fn merge_filters(cli: &Cli) -> Filters {
     Filters {
-        canons: canon.into_iter().collect(),
-        authors,
-        types,
-        works,
-        titles,
-        ..Filters::default()
+        canons: cli.canon.iter().cloned().collect(),
+        authors: cli.authors.clone(),
+        types: cli.types.clone(),
+        works: cli.works.clone(),
+        titles: cli.titles.clone(),
+        categories: cli.categories.clone(),
+        dynasties: cli.dynasties.clone(),
+        juans: cli.juans.clone(),
     }
 }
 
 /// Map clap parse result to action + flags + filters.
 pub fn resolve(cli: Cli) -> CliOut {
-    let json = cli.json;
-    let mode = cli.mode.clone();
-    let explain = cli.explain;
-    let plain = cli.plain;
-    let script = cli.script.clone();
-    let copy = cli.copy;
-    let save = cli.save.clone();
-    let from = cli.from.clone();
-    let hit_index = cli.index;
-    let filters = merge_filters(cli.canon, cli.authors, cli.types, cli.works, cli.titles);
+    let filters = merge_filters(&cli);
     let mut out = CliOut {
         action: Action::Search,
         q: cli.query,
-        json,
-        mode,
-        explain,
-        plain,
-        script,
+        json: cli.json,
+        mode: cli.mode,
+        explain: cli.explain,
+        plain: cli.plain,
+        script: cli.script,
         filters,
-        context: 0,
-        copy,
-        save,
-        from,
-        hit_index,
-        shell: None,
-        http: None,
-        release: None,
-        remote: false,
-        apply: false,
-        full: false,
-        dry_run: false,
-        default_tag: None,
-        scope: None,
+        copy: cli.copy,
+        save: cli.save,
+        from: cli.from,
+        hit_index: cli.index,
+        limit: cli.limit,
+        offset: cli.offset,
+        within: cli.within,
+        ..CliOut::default()
     };
     match cli.command {
         None => {}
@@ -108,7 +108,6 @@ pub fn resolve(cli: Cli) -> CliOut {
             out.action = Action::Verify;
             out.q = Some(text);
             out.mode = None;
-            out.filters = Filters::default();
         }
         Some(Cmds::Get { line_id, context }) => {
             out.action = Action::Get;
@@ -118,16 +117,12 @@ pub fn resolve(cli: Cli) -> CliOut {
             out.filters = Filters::default();
             out.context = context;
         }
-        Some(Cmds::Read { work, juan }) => {
+        Some(Cmds::Read { work, start_line }) => {
             out.action = Action::Read;
             out.q = Some(work);
             out.mode = None;
             out.explain = false;
-            if let Some(j) = juan {
-                if !out.filters.juans.contains(&j) {
-                    out.filters.juans.push(j);
-                }
-            }
+            out.start_line = start_line;
         }
         Some(Cmds::Cite { line_id }) => {
             out.action = Action::Cite;
@@ -165,7 +160,14 @@ pub fn resolve(cli: Cli) -> CliOut {
             out.explain = false;
             out.filters = Filters::default();
         }
-        Some(Cmds::Serve { http }) => {
+        Some(Cmds::Serve {
+            http,
+            stateless,
+            session_ttl,
+            allowed_hosts,
+            auth_token,
+            max_concurrency,
+        }) => {
             out.action = Action::Serve;
             out.q = None;
             out.json = false;
@@ -179,6 +181,11 @@ pub fn resolve(cli: Cli) -> CliOut {
             out.from = None;
             out.hit_index = None;
             out.http = http;
+            out.stateless = stateless;
+            out.session_ttl = session_ttl;
+            out.allowed_hosts = allowed_hosts;
+            out.auth_token = auth_token;
+            out.max_concurrency = max_concurrency;
         }
         Some(Cmds::Completion { shell }) => {
             out.action = Action::Completion;

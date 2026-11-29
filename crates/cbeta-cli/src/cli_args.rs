@@ -32,6 +32,21 @@ pub struct Cli {
     pub works: Vec<String>,
     #[arg(long = "title", global = true)]
     pub titles: Vec<String>,
+    #[arg(long = "category", global = true)]
+    pub categories: Vec<String>,
+    #[arg(long = "dynasty", global = true)]
+    pub dynasties: Vec<String>,
+    #[arg(long = "juan", global = true)]
+    pub juans: Vec<u32>,
+    /// Max hits/entries returned (search/catalog/read).
+    #[arg(long, global = true)]
+    pub limit: Option<usize>,
+    /// Pagination offset (0-based).
+    #[arg(long, global = true, default_value_t = 0)]
+    pub offset: usize,
+    /// Override proximity character window for `near`/`before` searches.
+    #[arg(long, global = true)]
+    pub within: Option<u32>,
     /// Display script: `s` 简体, `t` 繁體. Unset keeps default 繁體.
     #[arg(long, global = true, value_parser = ["s", "t"])]
     pub script: Option<String>,
@@ -64,11 +79,12 @@ pub enum Cmds {
         #[arg(short = 'C', long = "context", default_value_t = 0)]
         context: u32,
     },
-    /// List lines of a work (optionally one juan) in `line_id` order.
+    /// List lines of a work (one juan via `--juan N`) in `line_id` order.
     Read {
         work: String,
-        #[arg(long)]
-        juan: Option<u32>,
+        /// Start listing from the first line `>= start_line`.
+        #[arg(long = "start-line")]
+        start_line: Option<String>,
     },
     /// Print CBETA citation string only.
     Cite {
@@ -90,9 +106,24 @@ pub enum Cmds {
     },
     /// stdio MCP, or HTTP when `--http ADDR` is set.
     Serve {
-        /// Bind address for HTTP (e.g. `127.0.0.1:1873` or `127.0.0.1:0`).
+        /// Bind address for HTTP (e.g. `127.0.0.1:1873` or `0.0.0.0:1873`).
         #[arg(long)]
         http: Option<String>,
+        /// Serve HTTP MCP statelessly (no session ID, JSON responses).
+        #[arg(long)]
+        stateless: bool,
+        /// Idle session TTL in seconds for stateful HTTP MCP (0 disables timeout).
+        #[arg(long = "session-ttl")]
+        session_ttl: Option<u64>,
+        /// Extra allowed `Host` header values for HTTP (`*` disables Host validation).
+        #[arg(long = "allowed-host")]
+        allowed_hosts: Vec<String>,
+        /// Bearer token required on HTTP `/mcp` and `/search` (`/healthz` remains open).
+        #[arg(long = "auth-token")]
+        auth_token: Option<String>,
+        /// Max concurrent blocking search/MCP requests in HTTP mode.
+        #[arg(long = "max-concurrency")]
+        max_concurrency: Option<usize>,
     },
     /// Emit shell completion script to stdout (bash/zsh/fish/…).
     Completion {
@@ -157,6 +188,12 @@ mod tests {
             types: vec![],
             works: vec![],
             titles: vec![],
+            categories: vec![],
+            dynasties: vec![],
+            juans: vec![],
+            limit: None,
+            offset: 0,
+            within: None,
             script: None,
             save: None,
             from: None,
@@ -207,7 +244,7 @@ mod tests {
             (
                 Cmds::Read {
                     work: "T0235".into(),
-                    juan: Some(1),
+                    start_line: None,
                 },
                 Action::Read,
                 Some("T0235"),
@@ -236,7 +273,18 @@ mod tests {
                 Action::Bench,
                 Some("s"),
             ),
-            (Cmds::Serve { http: None }, Action::Serve, None),
+            (
+                Cmds::Serve {
+                    http: None,
+                    stateless: false,
+                    session_ttl: None,
+                    allowed_hosts: vec![],
+                    auth_token: None,
+                    max_concurrency: None,
+                },
+                Action::Serve,
+                None,
+            ),
             (
                 Cmds::Completion {
                     shell: clap_complete::Shell::Bash,
@@ -403,13 +451,15 @@ mod tests {
     #[test]
     fn resolve_read_wires_juan_into_filters() {
         let mut cli = base_cli();
+        cli.juans = vec![1];
         cli.command = Some(Cmds::Read {
             work: "T0235".into(),
-            juan: Some(1),
+            start_line: Some("T08n0235_p0748c17".into()),
         });
         let out = resolve(cli);
         assert_eq!(out.action, Action::Read);
         assert_eq!(out.filters.juans, vec![1]);
+        assert_eq!(out.start_line.as_deref(), Some("T08n0235_p0748c17"));
     }
 
     #[test]
