@@ -16,6 +16,10 @@ Data repo: https://github.com/wedreamer/cbeta-corpus
 | flock + disk precheck on fetch/build | landed |
 | `cbeta info` TTY extras (stale / disk hint) | landed |
 | no-index / ghost-get human hints | landed |
+| Search & verify filter pushdown (`CatalogIndex` + `work_id`/`juan`) | landed (s2t/NFKC catalog matching; no rebuild required) |
+| FST `get -C` neighbor lookup + `read` pagination (`--limit`/`--offset`/`--start-line`) | landed |
+| True 1-char `?` wildcard + `verify` in-line substring & cross-line `matched_lines` | landed |
+| Hosted HTTP MCP hardening (`--stateless`, `--session-ttl`, `--auth-token`, `--allowed-host`, `--max-concurrency`, `/healthz`, `CURRENT` hot-reload) | landed |
 
 ## Next
 

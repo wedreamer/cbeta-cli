@@ -1,27 +1,68 @@
-//! REST `POST /search` — same JSON body as MCP `SearchArgs` / CLI search filters.
+//! REST `POST /search` and `GET /healthz` for HTTP serve.
 
 use std::sync::Arc;
+use std::time::Instant;
 
 use axum::extract::State;
 use axum::http::StatusCode;
 use axum::response::{IntoResponse, Response};
 use axum::Json;
-use cbeta_search::OpenIndex;
+use cbeta_search::DEFAULT_LIMIT;
 use serde_json::json;
+use tokio::sync::Semaphore;
 
+use super::reload::IndexHolder;
 use crate::mcp::handlers;
 use crate::mcp::tools::SearchArgs;
 
-/// Shared state for REST handlers (index opened once at serve start).
+const SLOW_HTTP_MS: u128 = 200;
+
+/// Shared state for REST handlers (hot-reloading index holder + concurrency gate).
 #[derive(Clone)]
 pub struct RestState {
-    /// `None` when no index was available at start → POST returns 503.
-    pub index: Option<Arc<OpenIndex>>,
+    /// Hot-reloading index holder (`None` → 503).
+    pub holder: IndexHolder,
+    /// Concurrency limit shared with MCP handlers.
+    pub semaphore: Option<Arc<Semaphore>>,
+    /// Configured max concurrency (reported on `/healthz`).
+    pub max_concurrency: usize,
 }
 
-/// `POST /search` → `{ "hits": [ Hit… ] }` (200 even when empty).
-///
-/// Body is `SearchArgs` JSON (`q`, optional `mode`/`clauses`/filters).
+/// `GET /healthz` → 200 when an index is loaded, 503 otherwise (unauthenticated for CLB probes).
+pub async fn get_healthz(State(state): State<RestState>) -> Response {
+    let in_flight = state
+        .semaphore
+        .as_ref()
+        .map(|s| state.max_concurrency.saturating_sub(s.available_permits()))
+        .unwrap_or(0);
+    let Some(index) = state.holder.get() else {
+        return (
+            StatusCode::SERVICE_UNAVAILABLE,
+            Json(json!({
+                "status": "no_index",
+                "index_loaded": false,
+                "in_flight": in_flight,
+            })),
+        )
+            .into_response();
+    };
+    let meta = index.meta.as_ref();
+    (
+        StatusCode::OK,
+        Json(json!({
+            "status": "ok",
+            "index_loaded": true,
+            "artifact_id": meta.map(|m| m.artifact_id.as_str()).unwrap_or(""),
+            "cbeta_tag": meta.map(|m| m.cbeta_tag.as_str()).unwrap_or(""),
+            "scope": meta.map(|m| m.scope.as_str()).unwrap_or(""),
+            "work_count": meta.map(|m| m.work_count).unwrap_or(0),
+            "in_flight": in_flight,
+        })),
+    )
+        .into_response()
+}
+
+/// `POST /search` → `{ "hits": [ Hit… ], "total": N, ... }` (200 even when empty).
 pub async fn post_search(
     State(state): State<RestState>,
     body: Result<Json<SearchArgs>, axum::extract::rejection::JsonRejection>,
@@ -37,7 +78,21 @@ pub async fn post_search(
         }
     };
 
-    let Some(index) = state.index.clone() else {
+    let _permit = match state.semaphore.as_ref() {
+        Some(sem) => match sem.clone().acquire_owned().await {
+            Ok(p) => Some(p),
+            Err(e) => {
+                return (
+                    StatusCode::SERVICE_UNAVAILABLE,
+                    Json(json!({ "error": format!("server busy: {e}") })),
+                )
+                    .into_response();
+            }
+        },
+        None => None,
+    };
+
+    let Some(index) = state.holder.get() else {
         return (
             StatusCode::SERVICE_UNAVAILABLE,
             Json(json!({
@@ -47,9 +102,29 @@ pub async fn post_search(
             .into_response();
     };
 
-    let outcome = tokio::task::spawn_blocking(move || handlers::run_search(args, Some(index)))
-        .await
-        .unwrap_or_else(|e| Err(format!("join: {e}")));
+    let t0 = Instant::now();
+    let outcome = tokio::task::spawn_blocking(move || {
+        handlers::run_search_with_default(args, Some(index), DEFAULT_LIMIT)
+    })
+    .await
+    .unwrap_or_else(|e| Err(format!("join: {e}")));
+
+    let ms = t0.elapsed().as_millis();
+    if ms >= SLOW_HTTP_MS {
+        tracing::warn!(
+            route = "/search",
+            elapsed_ms = ms,
+            ok = outcome.is_ok(),
+            "slow search"
+        );
+    } else {
+        tracing::info!(
+            route = "/search",
+            elapsed_ms = ms,
+            ok = outcome.is_ok(),
+            "rest search"
+        );
+    }
 
     match outcome {
         Ok(value) => (StatusCode::OK, Json(value)).into_response(),
@@ -77,9 +152,10 @@ mod tests {
     use crate::env_paths::env_lock;
     use axum::body::Body;
     use axum::http::{Request, StatusCode};
-    use axum::routing::post;
+    use axum::routing::{get, post};
     use axum::Router;
     use cbeta_core::{Action, Command, Filters, Format};
+    use cbeta_search::OpenIndex;
     use http_body_util::BodyExt;
     use tower::ServiceExt;
 
@@ -101,9 +177,15 @@ mod tests {
     }
 
     fn app(index: Option<Arc<OpenIndex>>) -> Router {
+        let state = RestState {
+            holder: IndexHolder::fixed(index),
+            semaphore: Some(Arc::new(Semaphore::new(4))),
+            max_concurrency: 4,
+        };
         Router::new()
             .route("/search", post(post_search))
-            .with_state(RestState { index })
+            .route("/healthz", get(get_healthz))
+            .with_state(state)
     }
 
     async fn post_body(app: Router, body: &str) -> (StatusCode, String) {
@@ -120,10 +202,21 @@ mod tests {
     }
 
     #[tokio::test]
-    async fn post_search_bad_json_is_400() {
+    async fn post_search_bad_json_is_400_and_healthz_503() {
         let (st, body) = post_body(app(None), "not-json").await;
         assert_eq!(st, StatusCode::BAD_REQUEST);
         assert!(body.contains("bad JSON") || body.contains("error"));
+
+        let res = app(None)
+            .oneshot(
+                Request::builder()
+                    .uri("/healthz")
+                    .body(Body::empty())
+                    .unwrap(),
+            )
+            .await
+            .unwrap();
+        assert_eq!(res.status(), StatusCode::SERVICE_UNAVAILABLE);
     }
 
     #[tokio::test]
@@ -134,7 +227,7 @@ mod tests {
     }
 
     #[tokio::test]
-    async fn post_search_hit_with_mini_index() {
+    async fn post_search_and_healthz_with_mini_index() {
         let (open, index_dir) = {
             let _g = env_lock();
             let corpus = mini_corpus();
@@ -157,6 +250,17 @@ mod tests {
             std::env::remove_var("CBETA_INDEX");
             (open, index_dir)
         };
+
+        let hz = app(Some(open.clone()))
+            .oneshot(
+                Request::builder()
+                    .uri("/healthz")
+                    .body(Body::empty())
+                    .unwrap(),
+            )
+            .await
+            .unwrap();
+        assert_eq!(hz.status(), StatusCode::OK);
 
         let (st, body) = post_body(app(Some(open.clone())), r#"{"q":"真性有为空"}"#).await;
         assert_eq!(st, StatusCode::OK, "{body}");

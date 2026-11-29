@@ -2,48 +2,98 @@
 
 #![deny(missing_docs)]
 
+mod catalog;
 mod context;
 mod error;
 mod hitmap;
 mod open;
 mod query_build;
+mod read;
 mod span;
 mod verify;
+mod verify_cross;
+mod verify_similar;
+mod wildcard;
 
-pub use context::{get_context, get_context_open, list_work_juan, list_work_juan_open, GetContext};
+pub use catalog::{CatalogIndex, WorkFilter};
+pub use context::{get_context, get_context_open, GetContext};
 pub use error::{Error, Result};
 pub use open::{active_artifact, open_search_index, OpenIndex};
-pub use verify::{verify, verify_open};
+pub use read::{
+    list_work_juan, list_work_juan_open, list_work_juan_page, list_work_juan_page_open, JuanPage,
+};
+pub use verify::{verify, verify_open, verify_open_with_filters, verify_with_filters};
 
 use cbeta_core::{Filters, Hit, ParsedQuery};
 use cbeta_parse::GaijiMap;
-use tantivy::collector::TopDocs;
+use tantivy::collector::{Count, TopDocs};
 use tantivy::query::TermQuery;
 use tantivy::schema::{IndexRecordOption, TantivyDocument, Term};
 
-use crate::hitmap::{collect_hits, doc_text_norm, doc_to_hit, passes_filters};
-use crate::query_build::build_query;
+use crate::hitmap::{
+    collect_hits, doc_text_norm, doc_to_hit, has_catalog_filters, passes_filters,
+    resolve_work_scope,
+};
+use crate::open::manual_reader;
+use crate::query_build::{build_query, wrap_with_filters};
 use crate::span::{confirm_span, needs_span_confirm};
+use crate::wildcard::{compile_wildcard, confirm_wildcard, WildcardPattern};
 
 /// Default max hits returned to the CLI.
 pub const DEFAULT_LIMIT: usize = 50;
 
-/// Oversample factor before char-span confirm cuts to `limit`.
+/// Oversample factor before post-recall confirm cuts to `limit`.
 const CONFIRM_OVERSAMPLE: usize = 8;
+/// Cap oversample fetch so high-offset/confirm queries remain bounded.
+const MAX_CONFIRM_FETCH: usize = 4_000;
+
+/// Paginated search outcome with total match count.
+#[derive(Debug, Clone, PartialEq)]
+pub struct SearchPage {
+    /// Hits in `[offset .. offset + limit]`.
+    pub hits: Vec<Hit>,
+    /// Total matched documents (exact when no post-filter; confirmed count when post-filtered).
+    pub total: usize,
+    /// Applied offset.
+    pub offset: usize,
+    /// Applied limit.
+    pub limit: usize,
+}
 
 /// Run a parsed query against the active artifact under `index_root`.
-///
-/// Opens the index once per call. Prefer [`search_on`] when reusing a reader
-/// (e.g. micro-benchmarks) so mmap open is not timed into every sample.
 pub fn search(
     index_root: &std::path::Path,
     parsed: &ParsedQuery,
     filters: &Filters,
     limit: usize,
 ) -> Result<Vec<Hit>> {
-    let (index, fields, _art) = open_search_index(index_root)?;
-    let reader = index.reader()?;
-    search_on(&reader, &fields, parsed, filters, limit)
+    Ok(search_page(index_root, parsed, filters, 0, limit)?.hits)
+}
+
+/// Paginated search against the active artifact under `index_root`.
+pub fn search_page(
+    index_root: &std::path::Path,
+    parsed: &ParsedQuery,
+    filters: &Filters,
+    offset: usize,
+    limit: usize,
+) -> Result<SearchPage> {
+    let (index, fields, art) = open_search_index(index_root)?;
+    let reader = manual_reader(&index)?;
+    let catalog = if has_catalog_filters(filters) {
+        CatalogIndex::load_from_artifact(&art)
+    } else {
+        None
+    };
+    search_page_on(
+        &reader,
+        &fields,
+        catalog.as_ref(),
+        parsed,
+        filters,
+        offset,
+        limit,
+    )
 }
 
 /// Search using an already-open [`OpenIndex`] (HTTP / MCP shared path).
@@ -53,7 +103,26 @@ pub fn search_open(
     filters: &Filters,
     limit: usize,
 ) -> Result<Vec<Hit>> {
-    search_on(&index.reader, &index.fields, parsed, filters, limit)
+    Ok(search_page_open(index, parsed, filters, 0, limit)?.hits)
+}
+
+/// Paginated search using an already-open [`OpenIndex`].
+pub fn search_page_open(
+    index: &OpenIndex,
+    parsed: &ParsedQuery,
+    filters: &Filters,
+    offset: usize,
+    limit: usize,
+) -> Result<SearchPage> {
+    search_page_on(
+        &index.reader,
+        &index.fields,
+        index.catalog.as_deref(),
+        parsed,
+        filters,
+        offset,
+        limit,
+    )
 }
 
 /// Run a parsed query on an already-open [`tantivy::IndexReader`].
@@ -66,57 +135,118 @@ pub fn search_on(
     filters: &Filters,
     limit: usize,
 ) -> Result<Vec<Hit>> {
-    let searcher = reader.searcher();
-    let gaiji = GaijiMap::default();
-    let query = build_query(parsed, fields, &gaiji)?;
-    let want = limit.max(1);
-    let fetch = if needs_span_confirm(&parsed.mode) {
-        want.saturating_mul(CONFIRM_OVERSAMPLE).max(want)
-    } else {
-        want
-    };
-    let top = searcher.search(&*query, &TopDocs::with_limit(fetch).order_by_score())?;
-    if needs_span_confirm(&parsed.mode) {
-        return confirm_hits(&searcher, fields, &top, filters, parsed, &gaiji, want);
-    }
-    let mut hits = collect_hits(&searcher, fields, &top, filters)?;
-    if hits.len() > want {
-        hits.truncate(want);
-    }
-    Ok(hits)
+    Ok(search_page_on(reader, fields, None, parsed, filters, 0, limit)?.hits)
 }
 
-fn confirm_hits(
-    searcher: &tantivy::Searcher,
+/// Paginated search on an already-open [`tantivy::IndexReader`] with optional [`CatalogIndex`].
+pub fn search_page_on(
+    reader: &tantivy::IndexReader,
     fields: &cbeta_index::LineSchema,
-    top: &[(f32, tantivy::DocAddress)],
-    filters: &Filters,
+    catalog: Option<&CatalogIndex>,
     parsed: &ParsedQuery,
-    gaiji: &GaijiMap,
+    filters: &Filters,
+    offset: usize,
     limit: usize,
-) -> Result<Vec<Hit>> {
-    let mut hits = Vec::with_capacity(limit.min(top.len()));
-    for (score, addr) in top {
-        if hits.len() >= limit {
-            break;
+) -> Result<SearchPage> {
+    let want = limit.max(1);
+    let Some((work_ids, needs_post_filter)) = resolve_work_scope(catalog, filters) else {
+        return Ok(SearchPage {
+            hits: Vec::new(),
+            total: 0,
+            offset,
+            limit: want,
+        });
+    };
+
+    let searcher = reader.searcher();
+    let gaiji = GaijiMap::default();
+    let base_query = build_query(parsed, fields, &gaiji)?;
+    let query = wrap_with_filters(base_query, fields, work_ids.as_deref(), &filters.juans);
+
+    let wildcard_pat: Option<WildcardPattern> = if parsed.mode == "wildcard" {
+        let raw_pat = parsed
+            .terms
+            .first()
+            .map(String::as_str)
+            .unwrap_or(&parsed.raw);
+        let pat = compile_wildcard(raw_pat, &gaiji);
+        if pat.needs_confirm {
+            Some(pat)
+        } else {
+            None
         }
-        let doc: TantivyDocument = searcher.doc(*addr)?;
-        let hit = doc_to_hit(&doc, fields, *score);
-        if !passes_filters(&hit, filters) {
+    } else {
+        None
+    };
+
+    let span_confirm = needs_span_confirm(&parsed.mode);
+    let need_confirm = span_confirm || wildcard_pat.is_some() || needs_post_filter;
+
+    if !need_confirm {
+        let (total, top) = searcher.search(
+            &*query,
+            &(
+                Count,
+                TopDocs::with_limit(want)
+                    .and_offset(offset)
+                    .order_by_score(),
+            ),
+        )?;
+        let hits = collect_hits(&searcher, fields, &top, &Filters::default())?;
+        return Ok(SearchPage {
+            hits,
+            total,
+            offset,
+            limit: want,
+        });
+    }
+
+    let fetch = offset
+        .saturating_add(want)
+        .saturating_mul(CONFIRM_OVERSAMPLE)
+        .clamp(want.max(64), MAX_CONFIRM_FETCH);
+    let top = searcher.search(&*query, &TopDocs::with_limit(fetch).order_by_score())?;
+
+    let mut confirmed = Vec::with_capacity(offset.saturating_add(want).min(top.len()));
+    for (score, addr) in top {
+        let doc: TantivyDocument = searcher.doc(addr)?;
+        let hit = doc_to_hit(&doc, fields, score);
+        if needs_post_filter && !passes_filters(&hit, filters) {
             continue;
         }
-        let text_norm = doc_text_norm(&doc, fields);
-        if confirm_span(&text_norm, parsed, gaiji) {
-            hits.push(hit);
+        if span_confirm || wildcard_pat.is_some() {
+            let text_norm = doc_text_norm(&doc, fields);
+            if span_confirm && !confirm_span(&text_norm, parsed, &gaiji) {
+                continue;
+            }
+            if let Some(ref pat) = wildcard_pat {
+                if !confirm_wildcard(&text_norm, pat) {
+                    continue;
+                }
+            }
         }
+        confirmed.push(hit);
     }
-    Ok(hits)
+
+    let total = confirmed.len();
+    let hits = if offset >= total {
+        Vec::new()
+    } else {
+        let end = offset.saturating_add(want).min(total);
+        confirmed[offset..end].to_vec()
+    };
+    Ok(SearchPage {
+        hits,
+        total,
+        offset,
+        limit: want,
+    })
 }
 
 /// Lookup one line by exact `line_id` STRING field.
 pub fn get_line(index_root: &std::path::Path, line_id: &str) -> Result<Option<Hit>> {
     let (index, fields, _art) = open_search_index(index_root)?;
-    let reader = index.reader()?;
+    let reader = manual_reader(&index)?;
     get_line_on(&reader, &fields, line_id)
 }
 
@@ -170,7 +300,6 @@ mod tests {
         let mut writer = index.writer(15_000_000).expect("w");
         add_lines(&mut writer, &fields, &sample(), &GaijiMap::default()).expect("add");
         writer.commit().expect("c");
-        // Write to disk for open_search_index path is heavier; exercise build_query via search on disk.
         let dir = std::env::temp_dir().join(format!(
             "cbeta-search-ut-{}-{}",
             std::process::id(),
@@ -252,13 +381,9 @@ mod tests {
             cbeta_tag: "2026R2".into(),
         };
         vec![
-            // covering span 2+5+2 = 9 ≤ 16
             meta("T30n1578_p0001a01", &format!("真如{}缘起", "中".repeat(5))),
-            // covering span 2+20+2 = 24 > 16
             meta("T30n1578_p0001a02", &format!("真如{}缘起", "中".repeat(20))),
-            // reverse order for BEFORE
             meta("T30n1578_p0001a03", &format!("缘起{}真如", "中".repeat(3))),
-            // + / NEAR/30 close
             meta("T30n1578_p0001a04", &format!("空性{}缘生", "中".repeat(20))),
             {
                 let mut s = sample();
@@ -289,15 +414,8 @@ mod tests {
         fs::write(dir.join("CURRENT"), "2026R2-spanok\n").unwrap();
         let pq = cbeta_core::parse_query("真如 NEAR/16 缘起").expect("parse");
         let hits = search(&dir, &pq, &Filters::default(), 10).unwrap();
-        assert!(
-            hits.iter().any(|h| h.line_id == "T30n1578_p0001a01"),
-            "expected close line; got {:?}",
-            hits.iter().map(|h| &h.line_id).collect::<Vec<_>>()
-        );
-        assert!(
-            !hits.iter().any(|h| h.line_id == "T30n1578_p0001a02"),
-            "far line must be dropped by span"
-        );
+        assert!(hits.iter().any(|h| h.line_id == "T30n1578_p0001a01"));
+        assert!(!hits.iter().any(|h| h.line_id == "T30n1578_p0001a02"));
         let _ = fs::remove_dir_all(&dir);
     }
 
@@ -345,7 +463,6 @@ mod tests {
     }
 
     fn neighbor_fixture() -> Vec<IndexableLine> {
-        // Non-contiguous lb numbers: arithmetic on b21 must NOT invent b22.
         vec![
             line("T30n1578_p0268b10", "鄰前四"),
             line("T30n1578_p0268b12", "鄰前三"),
@@ -378,13 +495,10 @@ mod tests {
 
     #[test]
     fn get_context_radius_4_includes_neighbors() {
-        // Given: sorted line_ids with gaps around b21
         let dir = write_fixture(&neighbor_fixture(), "nbr");
-        // When: radius 4 around the real verse line
         let got = get_context(&dir, "T30n1578_p0268b21", 4)
             .expect("ok")
             .expect("found");
-        // Then: center hit + 4 before + 4 after by sorted line_id (not arithmetic)
         assert_eq!(got.hit.line_id, "T30n1578_p0268b21");
         assert_eq!(got.context.len(), 8);
         let ids: Vec<_> = got.context.iter().map(|h| h.line_id.as_str()).collect();
@@ -401,24 +515,19 @@ mod tests {
                 "T30n1578_p0268b36",
             ]
         );
-        assert!(!ids.iter().any(|id| id.contains("b22")));
         let _ = fs::remove_dir_all(&dir);
     }
 
     #[test]
     fn get_line_missing_is_none() {
-        // Given: index with only b21 neighbors fixture
         let dir = write_fixture(&neighbor_fixture(), "miss");
-        // When: ghost a12 (negative only)
         let miss = get_context(&dir, "T30n1578_p0268a12", 4).expect("ok");
-        // Then: None, not an error
         assert!(miss.is_none());
         let _ = fs::remove_dir_all(&dir);
     }
 
     #[test]
     fn list_work_juan_t0235() {
-        // Given: T0235 juan 1 lines mixed with T1578
         let mut lines = neighbor_fixture();
         lines.push(IndexableLine {
             line: ParsedLine {
@@ -460,13 +569,47 @@ mod tests {
             cbeta_tag: "2026R2".into(),
         });
         let dir = write_fixture(&lines, "t0235");
-        // When: list work+juan
         let hits = list_work_juan(&dir, "T0235", 1).expect("list");
-        // Then: only juan 1, sorted by line_id
         assert_eq!(hits.len(), 2);
         assert_eq!(hits[0].line_id, "T08n0235_p0748c17");
         assert_eq!(hits[1].line_id, "T08n0235_p0748c18");
         assert!(hits.iter().all(|h| h.work_id == "T0235" && h.juan == 1));
+        let _ = fs::remove_dir_all(&dir);
+    }
+
+    #[test]
+    fn search_page_wildcard_and_multiword_and_pagination() {
+        let lines = vec![
+            line("T30n1578_p0001a01", "身如蓮華色"),
+            line("T30n1578_p0001a02", "身如青蓮色"),
+            line("T30n1578_p0001a03", "真性有為空，如幻緣生故"),
+            line("T30n1578_p0001a04", "般若波羅蜜多"),
+        ];
+        let dir = write_fixture(&lines, "page-wc");
+        let open = OpenIndex::open(&dir).expect("open");
+
+        let wc = cbeta_core::parse_query("莲?色").unwrap();
+        let wc_page = search_page_open(&open, &wc, &Filters::default(), 0, 10).unwrap();
+        assert_eq!(wc_page.total, 1);
+        assert_eq!(wc_page.hits[0].line_id, "T30n1578_p0001a01");
+
+        let edge_wc = cbeta_core::parse_query("?色").unwrap();
+        let edge_page = search_page_open(&open, &edge_wc, &Filters::default(), 0, 10).unwrap();
+        assert_eq!(edge_page.hits.len(), 2);
+
+        let multi = cbeta_core::parse_query("真性 如幻").unwrap();
+        let m_page = search_page_open(&open, &multi, &Filters::default(), 0, 10).unwrap();
+        assert_eq!(m_page.hits.len(), 1);
+        assert_eq!(m_page.hits[0].line_id, "T30n1578_p0001a03");
+
+        let kw = cbeta_core::parse_query("色").unwrap();
+        let p1 = search_page_open(&open, &kw, &Filters::default(), 0, 1).unwrap();
+        assert_eq!(p1.hits.len(), 1);
+        assert_eq!(p1.total, 2);
+        let p2 = search_page_open(&open, &kw, &Filters::default(), 1, 1).unwrap();
+        assert_eq!(p2.hits.len(), 1);
+        assert_ne!(p1.hits[0].line_id, p2.hits[0].line_id);
+
         let _ = fs::remove_dir_all(&dir);
     }
 }

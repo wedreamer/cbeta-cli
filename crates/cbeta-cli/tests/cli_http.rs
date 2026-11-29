@@ -75,8 +75,14 @@ struct HttpChild {
 impl HttpChild {
     /// Spawn `cbeta serve --http <addr>` with piped stderr; kill on drop.
     fn spawn_http(corpus: &Path, index: &Path, addr: &str) -> Self {
+        Self::spawn_http_args(corpus, index, addr, &[])
+    }
+
+    /// Spawn `cbeta serve --http <addr> [extra...]` with piped stderr; kill on drop.
+    fn spawn_http_args(corpus: &Path, index: &Path, addr: &str, extra: &[&str]) -> Self {
         let mut cmd = cbeta_env(corpus, index);
         cmd.args(["serve", "--http", addr])
+            .args(extra)
             .stdin(Stdio::null())
             .stdout(Stdio::piped())
             .stderr(Stdio::piped());
@@ -1034,6 +1040,276 @@ fn non_surface_rest_not_product_200() {
         "POST /get must not be product 200; got {st_post_get}; body={body_post_get}"
     );
     assert_ne!(st_post_get, 200, "POST /get must not be 200");
+}
+
+fn http_request_custom(
+    port: u16,
+    method: &str,
+    path: &str,
+    host: Option<&str>,
+    auth_token: Option<&str>,
+    accept: Option<&str>,
+    body: Option<&str>,
+) -> (u16, Vec<(String, String)>, String) {
+    let addr = format!("127.0.0.1:{port}");
+    let mut stream =
+        TcpStream::connect_timeout(&addr.parse().expect("socket addr"), Duration::from_secs(2))
+            .unwrap_or_else(|e| panic!("connect {addr}: {e}"));
+    stream
+        .set_read_timeout(Some(Duration::from_secs(5)))
+        .expect("read timeout");
+    stream
+        .set_write_timeout(Some(Duration::from_secs(5)))
+        .expect("write timeout");
+    let host_hdr = host.unwrap_or(&addr);
+    let mut req = format!("{method} {path} HTTP/1.1\r\nHost: {host_hdr}\r\nConnection: close\r\n");
+    if let Some(tok) = auth_token {
+        req.push_str(&format!("Authorization: Bearer {tok}\r\n"));
+    }
+    if let Some(acc) = accept {
+        req.push_str(&format!("Accept: {acc}\r\n"));
+    }
+    if let Some(b) = body {
+        req.push_str(&format!(
+            "Content-Type: application/json\r\nContent-Length: {}\r\n\r\n{b}",
+            b.len()
+        ));
+    } else {
+        req.push_str("\r\n");
+    }
+    stream
+        .write_all(req.as_bytes())
+        .unwrap_or_else(|e| panic!("write req: {e}"));
+    let mut raw = Vec::new();
+    stream
+        .read_to_end(&mut raw)
+        .unwrap_or_else(|e| panic!("read resp: {e}"));
+    let end = find_http_header_end(&raw)
+        .unwrap_or_else(|| panic!("no HTTP headers in {}", String::from_utf8_lossy(&raw)));
+    let head = String::from_utf8_lossy(&raw[..end]);
+    let (status, headers) = parse_http_status_headers(&head);
+    let body_str = String::from_utf8_lossy(&raw[end..]).into_owned();
+    (status, headers, body_str)
+}
+
+#[test]
+fn http_healthz_ok_with_index_and_503_without() {
+    let (corpus, index) = built();
+    let mut ok_child = HttpChild::spawn_http(&corpus, &index, "127.0.0.1:0");
+    let ok_port = ok_child.wait_until_listening(READY_TIMEOUT);
+    let (st_ok, body_ok) = http_get(ok_port, "/healthz");
+    assert_eq!(st_ok, 200, "GET /healthz must be 200; body={body_ok}");
+    let v_ok: Value = serde_json::from_str(body_ok.trim()).expect("healthz json");
+    assert_eq!(v_ok["status"], "ok");
+    assert_eq!(v_ok["cbeta_tag"], "2026R2");
+    assert!(v_ok["artifact_id"].as_str().is_some());
+    assert!(v_ok.get("in_flight").is_some());
+
+    let empty_idx = temp_dir("http-healthz-empty");
+    let mut err_child = HttpChild::spawn_http(&corpus, &empty_idx, "127.0.0.1:0");
+    let err_port = err_child.wait_until_listening(READY_TIMEOUT);
+    let (st_err, body_err) = http_get(err_port, "/healthz");
+    assert_eq!(
+        st_err, 503,
+        "no-index /healthz must be 503; body={body_err}"
+    );
+}
+
+#[test]
+fn http_mcp_stateless_no_session_id_returns_json() {
+    let (corpus, index) = built();
+    let mut child = HttpChild::spawn_http_args(&corpus, &index, "127.0.0.1:0", &["--stateless"]);
+    let port = child.wait_until_listening(READY_TIMEOUT);
+
+    let call = serde_json::to_string(&json!({
+        "jsonrpc": "2.0",
+        "id": 77,
+        "method": "tools/call",
+        "params": {
+            "name": "cbeta_search",
+            "arguments": { "q": QUERY }
+        }
+    }))
+    .expect("serialize");
+
+    let (st, hdrs, body) = http_request_custom(
+        port,
+        "POST",
+        "/mcp",
+        None,
+        None,
+        Some("application/json, text/event-stream"),
+        Some(&call),
+    );
+    assert_eq!(st, 200, "stateless POST /mcp must be 200; body={body}");
+    let ct = header_value(&hdrs, "content-type").unwrap_or("");
+    assert!(
+        ct.contains("application/json"),
+        "stateless mode must respond application/json; ct={ct}; body={body}"
+    );
+    let resp: Value = serde_json::from_str(body.trim()).expect("stateless JSON");
+    let payload = mcp_extract_tool_payload(&resp);
+    mcp_assert_search_line_id(&payload, "stateless MCP");
+}
+
+#[test]
+fn http_auth_token_protects_search_and_mcp_keeps_healthz_open() {
+    let (corpus, index) = built();
+    let mut child = HttpChild::spawn_http_args(
+        &corpus,
+        &index,
+        "127.0.0.1:0",
+        &["--stateless", "--auth-token", "test-secret"],
+    );
+    let port = child.wait_until_listening(READY_TIMEOUT);
+
+    let (st_hz, _, _) = http_request_custom(port, "GET", "/healthz", None, None, None, None);
+    assert_eq!(st_hz, 200, "/healthz must stay open without Bearer auth");
+
+    let q = serde_json::to_string(&json!({ "q": QUERY })).expect("serialize");
+    let (st_no, _, _) = http_request_custom(port, "POST", "/search", None, None, None, Some(&q));
+    assert_eq!(st_no, 401, "POST /search without token must be 401");
+
+    let (st_bad, _, _) =
+        http_request_custom(port, "POST", "/search", None, Some("wrong"), None, Some(&q));
+    assert_eq!(st_bad, 401, "POST /search with wrong token must be 401");
+
+    let (st_ok, _, body_ok) = http_request_custom(
+        port,
+        "POST",
+        "/search",
+        None,
+        Some("test-secret"),
+        None,
+        Some(&q),
+    );
+    assert_eq!(st_ok, 200, "POST /search with valid token: {body_ok}");
+
+    let mcp_req = serde_json::to_string(&json!({
+        "jsonrpc": "2.0",
+        "id": 9,
+        "method": "tools/list"
+    }))
+    .expect("serialize");
+    let (st_mcp_no, _, _) = http_request_custom(
+        port,
+        "POST",
+        "/mcp",
+        None,
+        None,
+        Some("application/json, text/event-stream"),
+        Some(&mcp_req),
+    );
+    assert_eq!(st_mcp_no, 401, "POST /mcp without token must be 401");
+
+    let (st_mcp_ok, _, body_mcp) = http_request_custom(
+        port,
+        "POST",
+        "/mcp",
+        None,
+        Some("test-secret"),
+        Some("application/json, text/event-stream"),
+        Some(&mcp_req),
+    );
+    assert_eq!(st_mcp_ok, 200, "POST /mcp with valid token: {body_mcp}");
+}
+
+#[test]
+fn http_allowed_host_permits_configured_host_on_mcp() {
+    let (corpus, index) = built();
+    let mut child = HttpChild::spawn_http_args(
+        &corpus,
+        &index,
+        "127.0.0.1:0",
+        &["--stateless", "--allowed-host", "cbeta.example.com"],
+    );
+    let port = child.wait_until_listening(READY_TIMEOUT);
+
+    let mcp_req = serde_json::to_string(&json!({
+        "jsonrpc": "2.0",
+        "id": 11,
+        "method": "tools/call",
+        "params": { "name": "cbeta_index_info", "arguments": {} }
+    }))
+    .expect("serialize");
+
+    let (st, _, body) = http_request_custom(
+        port,
+        "POST",
+        "/mcp",
+        Some("cbeta.example.com"),
+        None,
+        Some("application/json, text/event-stream"),
+        Some(&mcp_req),
+    );
+    assert_eq!(
+        st, 200,
+        "Host: cbeta.example.com must be permitted; body={body}"
+    );
+}
+
+#[test]
+fn http_valid_current_swap_hot_reloads_artifact() {
+    let (corpus, index) = built();
+    let mut child = HttpChild::spawn_http(&corpus, &index, "127.0.0.1:0");
+    let port = child.wait_until_listening(READY_TIMEOUT);
+
+    // Before swap: unique second-version marker absent.
+    let marker = "新版熱切換獨有驗証句";
+    let body_marker = serde_json::to_string(&json!({ "q": marker })).expect("serialize");
+    let (st1, resp1) = http_post_json(port, "/search", &body_marker);
+    assert_eq!(st1, 200);
+    let v1: Value = serde_json::from_str(resp1.trim()).expect("json");
+    assert!(
+        v1["hits"].as_array().is_some_and(|a| a.is_empty()),
+        "marker must not exist before swap: {v1}"
+    );
+
+    // Build a modified copy of mini corpus into the same index root → new sibling + updated CURRENT.
+    let corpus2 = temp_dir("http-reload-corp2");
+    copy_dir_all(&corpus, &corpus2);
+    let xml_path = corpus2.join("xml-p5/T/T30/T30n1578.xml");
+    let xml = std::fs::read_to_string(&xml_path).expect("read xml");
+    let updated_xml = xml.replace("不起似空華", "不起似空華，新版熱切換獨有驗証句");
+    std::fs::write(&xml_path, updated_xml).expect("write updated xml");
+
+    let build2 = cbeta_env(&corpus2, &index)
+        .args(["build", "--scope", "ci-minimal"])
+        .output()
+        .expect("build2");
+    assert_eq!(
+        build2.status.code(),
+        Some(0),
+        "build2 failed: {}",
+        String::from_utf8_lossy(&build2.stderr)
+    );
+
+    // Wait past 2s RELOAD_CHECK_INTERVAL so IndexHolder sees the new CURRENT.
+    thread::sleep(Duration::from_millis(2200));
+
+    let (st2, resp2) = http_post_json(port, "/search", &body_marker);
+    assert_eq!(st2, 200, "post-reload search failed: {resp2}");
+    let v2: Value = serde_json::from_str(resp2.trim()).expect("json");
+    assert!(
+        v2["hits"]
+            .as_array()
+            .is_some_and(|a| !a.is_empty() && a[0]["line_id"] == "T30n1578_p0268b22"),
+        "expected hot-reloaded artifact to match new marker; got {v2}"
+    );
+}
+
+fn copy_dir_all(src: &Path, dst: &Path) {
+    std::fs::create_dir_all(dst).expect("mkdir dst");
+    for ent in std::fs::read_dir(src).expect("read_dir") {
+        let ent = ent.expect("entry");
+        let p = ent.path();
+        let target = dst.join(ent.file_name());
+        if ent.file_type().expect("ft").is_dir() {
+            copy_dir_all(&p, &target);
+        } else {
+            std::fs::copy(&p, &target).expect("copy file");
+        }
+    }
 }
 
 // Keep CARGO_BIN_EXE_cbeta referenced for clarity (cbeta_env uses it).

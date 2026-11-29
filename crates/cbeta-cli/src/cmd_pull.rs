@@ -1,6 +1,6 @@
 //! `cbeta pull` — report remote/lock latest vs CURRENT; optional `--apply` fetch.
 
-use cbeta_core::{Action, Filters};
+use cbeta_core::Action;
 
 use crate::cli_resolve::CliOut;
 use crate::cmd_fetch;
@@ -68,27 +68,9 @@ fn run_inner(out: &CliOut) -> Result<(), String> {
     let tag = resolve_release(&latest, &lock, Some(std::slice::from_ref(&latest)))?;
     let fetch_out = CliOut {
         action: Action::Fetch,
-        q: None,
-        json: false,
-        mode: None,
-        explain: false,
-        plain: false,
-        script: None,
-        filters: Filters::default(),
-        context: 0,
-        copy: false,
-        save: None,
-        from: None,
-        hit_index: None,
-        shell: None,
-        http: None,
         release: Some(tag),
-        remote: false,
-        apply: false,
-        full: false,
-        dry_run: false,
-        default_tag: None,
         scope: out.scope.clone(),
+        ..CliOut::default()
     };
     let code = cmd_fetch::run(&fetch_out);
     if code != 0 {
@@ -105,34 +87,14 @@ mod tests {
     use std::path::{Path, PathBuf};
     use std::time::{SystemTime, UNIX_EPOCH};
 
-    use cbeta_core::{Action, Filters};
+    use cbeta_core::Action;
 
     use crate::env_paths::env_lock;
 
     fn bare() -> CliOut {
         CliOut {
             action: Action::Pull,
-            q: None,
-            json: false,
-            mode: None,
-            explain: false,
-            plain: false,
-            script: None,
-            filters: Filters::default(),
-            context: 0,
-            copy: false,
-            save: None,
-            from: None,
-            hit_index: None,
-            shell: None,
-            http: None,
-            release: None,
-            remote: false,
-            apply: false,
-            full: false,
-            dry_run: false,
-            default_tag: None,
-            scope: None,
+            ..CliOut::default()
         }
     }
 

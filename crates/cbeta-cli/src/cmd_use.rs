@@ -163,32 +163,12 @@ mod tests {
     use std::path::PathBuf;
 
     use crate::env_paths::env_lock;
-    use cbeta_core::{Action, Filters};
+    use cbeta_core::Action;
 
     fn bare_out() -> CliOut {
         CliOut {
             action: Action::Use,
-            q: None,
-            json: false,
-            mode: None,
-            explain: false,
-            plain: false,
-            script: None,
-            filters: Filters::default(),
-            context: 0,
-            copy: false,
-            save: None,
-            from: None,
-            hit_index: None,
-            shell: None,
-            http: None,
-            release: None,
-            remote: false,
-            apply: false,
-            full: false,
-            dry_run: false,
-            default_tag: None,
-            scope: None,
+            ..CliOut::default()
         }
     }
 

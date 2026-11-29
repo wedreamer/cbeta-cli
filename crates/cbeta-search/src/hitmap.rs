@@ -2,9 +2,11 @@
 
 use cbeta_core::{Filters, Hit};
 use cbeta_index::LineSchema;
+use cbeta_parse::{normalize_for_search, GaijiMap};
 use tantivy::schema::{TantivyDocument, Value};
 use tantivy::Searcher;
 
+use crate::catalog::{CatalogIndex, WorkFilter};
 use crate::error::Result;
 
 /// Read stored fields into a [`Hit`].
@@ -42,25 +44,28 @@ pub fn doc_text_norm(doc: &TantivyDocument, fields: &LineSchema) -> String {
         .to_string()
 }
 
-/// True when hit passes all non-empty filter axes (substring for author/title).
+fn matches_substr_norm(hay: &str, needles: &[String]) -> bool {
+    let gaiji = GaijiMap::default();
+    let hay_norm = normalize_for_search(hay, &gaiji);
+    needles.iter().any(|q| {
+        let q_norm = normalize_for_search(q, &gaiji);
+        if q_norm.is_empty() {
+            hay.contains(q.as_str())
+        } else {
+            hay_norm.contains(q_norm.as_str()) || hay.contains(q.as_str())
+        }
+    })
+}
+
+/// True when hit passes all non-empty filter axes (script-agnostic substring for author/title).
 pub fn passes_filters(hit: &Hit, filters: &Filters) -> bool {
     if !filters.works.is_empty() && !filters.works.iter().any(|w| w == &hit.work_id) {
         return false;
     }
-    if !filters.authors.is_empty()
-        && !filters
-            .authors
-            .iter()
-            .any(|a| hit.author.contains(a.as_str()))
-    {
+    if !filters.authors.is_empty() && !matches_substr_norm(&hit.author, &filters.authors) {
         return false;
     }
-    if !filters.titles.is_empty()
-        && !filters
-            .titles
-            .iter()
-            .any(|t| hit.title.contains(t.as_str()))
-    {
+    if !filters.titles.is_empty() && !matches_substr_norm(&hit.title, &filters.titles) {
         return false;
     }
     if !filters.juans.is_empty() && !filters.juans.iter().any(|j| u64::from(*j) == hit.juan) {
@@ -77,9 +82,8 @@ pub fn passes_filters(hit: &Hit, filters: &Filters) -> bool {
             return false;
         }
     }
-    // types not stored on line docs in P0 — skip silently.
-    let _ = &filters.types;
-    let _ = &filters.categories;
+    // types/categories/dynasties are pushed down via CatalogIndex when present.
+    let _ = (&filters.types, &filters.categories, &filters.dynasties);
     true
 }
 
@@ -99,6 +103,42 @@ pub fn collect_hits(
         }
     }
     Ok(hits)
+}
+
+/// Whether `filters` contains any catalog-backed constraint (`type`/`category`/`dynasty`/etc.).
+pub(crate) fn has_catalog_filters(filters: &Filters) -> bool {
+    !filters.canons.is_empty()
+        || !filters.authors.is_empty()
+        || !filters.titles.is_empty()
+        || !filters.types.is_empty()
+        || !filters.categories.is_empty()
+        || !filters.dynasties.is_empty()
+}
+
+/// Resolve pushdown `work_ids` and whether post-filtering is still needed.
+/// Returns `None` when catalog filters matched 0 works (short-circuit empty result).
+pub(crate) fn resolve_work_scope(
+    catalog: Option<&CatalogIndex>,
+    filters: &Filters,
+) -> Option<(Option<Vec<String>>, bool)> {
+    match catalog {
+        Some(cat) => match cat.resolve_work_ids(filters) {
+            WorkFilter::Empty => None,
+            WorkFilter::All => Some((None, false)),
+            WorkFilter::Works(ids) => Some((Some(ids), false)),
+        },
+        None => {
+            let works = if filters.works.is_empty() {
+                None
+            } else {
+                Some(filters.works.clone())
+            };
+            let need_post = !filters.canons.is_empty()
+                || !filters.authors.is_empty()
+                || !filters.titles.is_empty();
+            Some((works, need_post))
+        }
+    }
 }
 
 #[cfg(test)]

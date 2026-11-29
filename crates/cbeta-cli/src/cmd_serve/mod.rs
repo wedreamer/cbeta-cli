@@ -1,18 +1,33 @@
 //! `cbeta serve`: stdio MCP, or HTTP when `--http ADDR` is set.
 
+mod auth;
 mod bind;
+pub(crate) mod config;
 mod http;
+pub(crate) mod reload;
 mod rest;
 
 use rmcp::{transport::stdio, ServiceExt};
 use tracing_subscriber::EnvFilter;
 
+use crate::cli_resolve::CliOut;
 use crate::mcp::CbetaMcp;
+use config::ServeHttpConfig;
 
 /// Run serve. `http` is `Some(addr)` for HTTP mode; `None` is stdio MCP.
+#[allow(dead_code)]
 pub fn run(http: Option<&str>) -> i32 {
     if let Some(addr) = http {
-        return http::run_http(addr);
+        return http::run_http_with_config(ServeHttpConfig::from_addr(addr), None);
+    }
+    run_stdio()
+}
+
+/// Run serve with full CLI/env HTTP configuration.
+pub fn run_with_opts(out: &CliOut) -> i32 {
+    if let Some(addr) = out.http.as_deref() {
+        let cfg = ServeHttpConfig::from_cli_out(addr, out);
+        return http::run_http_with_config(cfg, None);
     }
     run_stdio()
 }
@@ -67,5 +82,10 @@ mod tests {
     #[test]
     fn run_http_branch_rejects_bare_port() {
         assert_eq!(run(Some("1873")), 2);
+        let out = CliOut {
+            http: Some("1873".into()),
+            ..CliOut::default()
+        };
+        assert_eq!(run_with_opts(&out), 2);
     }
 }

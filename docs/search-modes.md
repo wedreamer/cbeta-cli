@@ -24,14 +24,14 @@ CBReader default proximity is 30 characters; agents should pass `distance` expli
 | `before` | A then B within N chars, order required |
 | `boolean` | `&` AND / `,` OR / `-` or English `NOT` exclude (no lexical `AND`/`OR`) |
 | `fuzzy` | **planned** — 1–2 char typo / 异体 after n-gram recall (no engine path today) |
-| `wildcard` | unknown single char `?`, max 2 per term (shipped; 2026R2 `莲?色` hits 青蓮色/紅蓮色) |
+| `wildcard` | unknown single char `?`, max 2 per term (shipped; offset-aware `PhraseQuery` + confirm; 2026R2 `莲?色` hits 青蓮色/紅蓮色) |
 | `dsl` | power-user string: CBReader `+ * & , - ?` or `NEAR/16` |
 
 Do not ship regex-over-corpus in v1. Semantic search is a later extra tool, never mixed into verify.
 
-## Structured near (MCP `clauses` landed; richer shape still planned)
+## Structured near, filters, and paging
 
-MCP `cbeta_search` accepts `clauses: Vec<String>` (plus `mode`) and maps them to `ParsedQuery` (default near/30; `before` → ordered/30; `keyword`/`phrase` pass through). Today clauses are plain strings: the per-clause object shape below (`within_chars`, `ordered`) is **planned**. There is still **no `Command.clauses` type and no `--clauses` CLI flag**, and no `--window` / `--limit` on the clap surface; the CLI keeps the string `q` through `parse_query`.
+MCP `cbeta_search` accepts `clauses: Vec<String>` (plus `mode`, `within_chars`, `limit`, `offset`, `script`, and `work`/`author`/`canon`/`type`/`title`/`category`/`dynasty`/`juan` filters). `clauses` maps to `ParsedQuery` (default near/30; `before` → ordered/30; `keyword`/`phrase` pass through). Today clauses are plain strings: the per-clause object shape below (`within_chars`, `ordered`) is **planned**. There is still **no `Command.clauses` type and no `--clauses` CLI flag**, and no `--window`; the CLI keeps string `q` through `parse_query`, with `--limit`, `--offset`, `--within`, `--category`, `--dynasty`, `--juan` (plus `read --start-line`), and `verify` filters + in-line substring / cross-line `matched_lines`.
 
 ```json
 {
@@ -46,7 +46,7 @@ MCP `cbeta_search` accepts `clauses: Vec<String>` (plus `mode`) and maps them to
 }
 ```
 
-`filters.types` matches the current `Filters.types` field name. `window`: `paragraph` (default, agent-friendly) | `gatha` | `juan` (CBReader-compatible, coarser). `window` / `limit` do not exist on `Command` or any transport yet; per-clause `within_chars` / `ordered` are planned (MCP `clauses` is `Vec<String>` today).
+`filters.types` matches the current `Filters.types` field name. `window`: `paragraph` (default, agent-friendly) | `gatha` | `juan` (CBReader-compatible, coarser) remains **planned** (`--window` does not exist yet); per-clause `within_chars` / `ordered` are also planned (`cbeta_search` takes top-level `within_chars` and `clauses: Vec<String>` today). `limit` / `offset` are shipped across CLI and MCP (`read` also supports `--start-line` / `start_line_id`).
 
 ## String DSL (humans + CBReader aliases)
 

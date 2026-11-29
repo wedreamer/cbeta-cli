@@ -116,11 +116,8 @@ fn defect_ledger_catalog_title_chengweishi_never_exit_2() {
     );
 }
 
-/// DEFECT_LEDGER (full corpus): catalog `--title` is raw substring — simplified
-/// `成唯识` does not match traditional `成唯識論`, so T1585 is absent.
-///
-/// This is the CURRENT observable closest to the plan's "no T1585" claim (the
-/// traditional-title path no longer drops T1585 once sidecar titles are filled).
+/// FIXED DEFECT_LEDGER (full corpus): catalog `--title` now folds 繁/简 + NFKC,
+/// so simplified `成唯识` MUST surface `T1585` (exit 0 for both TTY and `--json`).
 #[test]
 fn defect_ledger_catalog_title_simplified_misses_t1585() {
     if skip_unless_cbeta_full() {
@@ -133,26 +130,28 @@ fn defect_ledger_catalog_title_simplified_misses_t1585() {
     let tty = run(&corpus, &index, &["catalog", "--title", "成唯识"]);
     let tty_out = stdout_utf8(&tty);
     let tty_code = tty.status.code();
-    assert!(
-        tty_code == Some(0) || tty_code == Some(1),
-        "DEFECT_LEDGER simplified title TTY exit 0|1 never 2; got {tty_code:?}; stderr={}",
+    assert_eq!(
+        tty_code,
+        Some(0),
+        "simplified title TTY must exit 0; got {tty_code:?}; stderr={}",
         String::from_utf8_lossy(&tty.stderr)
     );
     assert!(
-        !tty_out.contains("T1585"),
-        "DEFECT_LEDGER: simplified 成唯识 must not surface T1585; got:\n{tty_out}"
+        tty_out.contains("T1585"),
+        "simplified 成唯识 must surface T1585; got:\n{tty_out}"
     );
     // When: --json
     let json = run(&corpus, &index, &["catalog", "--json", "--title", "成唯识"]);
     let json_out = stdout_utf8(&json);
     let json_code = json.status.code();
-    assert!(
-        json_code == Some(0) || json_code == Some(1),
-        "DEFECT_LEDGER simplified title --json exit 0|1 never 2; got {json_code:?}; stderr={}",
+    assert_eq!(
+        json_code,
+        Some(0),
+        "simplified title --json must exit 0; got {json_code:?}; stderr={}",
         String::from_utf8_lossy(&json.stderr)
     );
     assert!(
-        !json_out.contains("T1585"),
-        "DEFECT_LEDGER: simplified 成唯识 --json must not surface T1585; got:\n{json_out}"
+        json_out.contains("T1585"),
+        "simplified 成唯识 --json must surface T1585; got:\n{json_out}"
     );
 }

@@ -148,6 +148,19 @@ pub fn parse_query(q: &str) -> Result<ParsedQuery, ParseError> {
     if let Some(parsed) = parse_exclusion(&raw) {
         return Ok(parsed);
     }
+    let words: Vec<String> = raw.split_whitespace().map(str::to_string).collect();
+    if words.len() > 1 {
+        return Ok(ParsedQuery {
+            raw,
+            mode: "keyword".into(),
+            terms: words,
+            within_chars: None,
+            wildcard: None,
+            ordered: None,
+            bool_op: None,
+            excluded: Vec::new(),
+        });
+    }
     Ok(ParsedQuery {
         raw: raw.clone(),
         mode: "keyword".into(),
@@ -279,6 +292,10 @@ mod tests {
         assert_eq!(p.mode, "keyword");
         assert_eq!(p.ordered, None);
         assert!(p.excluded.is_empty());
+
+        let multi = parse_query("般若   波罗蜜").unwrap();
+        assert_eq!(multi.mode, "keyword");
+        assert_eq!(multi.terms, vec!["般若", "波罗蜜"]);
     }
 
     #[test]

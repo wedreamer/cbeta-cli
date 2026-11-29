@@ -319,3 +319,51 @@ fn get_script_t_keeps_traditional_and_line_id() {
         "traditional verse body; got:\n{stdout}"
     );
 }
+
+#[test]
+fn get_script_s_converts_display_keeps_line_id() {
+    let (corpus, index) = built();
+    let out = run(
+        &corpus,
+        &index,
+        &["get", "--json", "--script", "s", "T30n1578_p0268b21"],
+    );
+    let stdout = stdout_utf8(&out);
+    assert_eq!(out.status.code(), Some(0));
+    let v: serde_json::Value = serde_json::from_str(&stdout).expect("json");
+    assert_eq!(v["hit"]["line_id"], "T30n1578_p0268b21");
+    let text = v["hit"]["text_raw"].as_str().unwrap_or("");
+    let title = v["hit"]["title"].as_str().unwrap_or("");
+    assert!(text.contains("为") && text.contains("缘"), "text={text}");
+    assert!(title.contains("论"), "title={title}");
+}
+
+#[test]
+fn read_paged_offset_limit_and_start_line() {
+    let (corpus, index) = built();
+    let out = run(
+        &corpus,
+        &index,
+        &[
+            "read",
+            "T1578",
+            "--juan",
+            "1",
+            "--limit",
+            "1",
+            "--offset",
+            "0",
+            "--start-line",
+            "T30n1578_p0268b22",
+            "--json",
+        ],
+    );
+    let stdout = stdout_utf8(&out);
+    assert_eq!(out.status.code(), Some(0));
+    let v: serde_json::Value = serde_json::from_str(&stdout).expect("json");
+    let arr = v["hits"].as_array().expect("read --json hits array");
+    assert_eq!(arr.len(), 1);
+    assert_eq!(v["total"], 1);
+    assert_eq!(v["has_more"], false);
+    assert_eq!(arr[0]["line_id"], "T30n1578_p0268b22");
+}

@@ -9,7 +9,8 @@ use unicode_normalization::UnicodeNormalization;
 /// Punctuation stripped from search keys (汉字 order preserved).
 const STRIP_PUNCT: &[char] = &[
     '，', '。', '、', '；', '：', '！', '？', '「', '」', '『', '』', ',', '.', ';', ':', '!', '?',
-    '"', '\'', '（', '）', '(', ')',
+    '"', '\'', '（', '）', '(', ')', '“', '”', '‘', '’', '《', '》', '〈', '〉', '【', '】', '〔',
+    '〕', '…', '·',
 ];
 
 /// Shared OpenCC s2t converter (lazy, process-wide).
@@ -51,9 +52,11 @@ pub fn t2s(text: &str) -> String {
     }
 }
 
-/// Strip configured punctuation; keep 汉字 and other non-punct order.
+/// Strip configured punctuation and whitespace; keep 汉字 and other non-punct order.
 pub fn strip_punct(text: &str) -> String {
-    text.chars().filter(|c| !STRIP_PUNCT.contains(c)).collect()
+    text.chars()
+        .filter(|c| !c.is_whitespace() && !STRIP_PUNCT.contains(c))
+        .collect()
 }
 
 /// Full search-key pipeline used for both query and index text.
@@ -101,6 +104,8 @@ mod tests {
         assert_eq!(out, "真性有為空緣生故如幻");
         assert!(!out.contains('，'));
         assert!(!out.contains('。'));
+        let pasted = normalize_query("“《般若》\u{3000}波罗蜜 \n…·”", &g);
+        assert_eq!(pasted, "般若波羅蜜");
     }
 
     #[test]

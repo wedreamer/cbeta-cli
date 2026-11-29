@@ -386,6 +386,134 @@ fn cli_search_clauses_flag_rejected() {
     );
 }
 
+#[test]
+fn mcp_search_filters_paging_script_and_compact_json() {
+    let corpus = mini_corpus();
+    let index = temp_dir("mcp-search-full");
+    build_mini(&corpus, &index);
+    let mut mcp = McpChild::spawn(&corpus, &index);
+    mcp.initialize();
+
+    let body = mcp.call_tool(
+        101,
+        "cbeta_search",
+        json!({
+            "q": "空",
+            "work": ["T1578"],
+            "type": ["lun"],
+            "limit": 1,
+            "offset": 0,
+            "script": "s"
+        }),
+    );
+    let hits = body["hits"].as_array().expect("hits array");
+    assert_eq!(hits.len(), 1, "limit=1 must return 1 hit; body={body}");
+    assert_eq!(hits[0]["work_id"], "T1578");
+    assert!(body["total"].as_u64().unwrap_or(0) >= 2);
+    assert_eq!(body["has_more"], true);
+    let text_raw = hits[0]["text_raw"].as_str().unwrap_or("");
+    assert!(
+        text_raw.contains('为') || text_raw.contains('无'),
+        "script=s must output Simplified; got {text_raw}"
+    );
+
+    let near = mcp.call_tool(
+        102,
+        "cbeta_search",
+        json!({
+            "mode": "near",
+            "clauses": ["真性", "缘生"],
+            "within_chars": 9
+        }),
+    );
+    assert!(
+        near["hits"]
+            .as_array()
+            .is_some_and(|a| a.iter().any(|h| h["line_id"] == "T30n1578_p0268b21")),
+        "within_chars=9 should hit b21; got {near}"
+    );
+}
+
+#[test]
+fn mcp_verify_substring_and_multiline() {
+    let corpus = mini_corpus();
+    let index = temp_dir("mcp-verify-multi");
+    build_mini(&corpus, &index);
+    let mut mcp = McpChild::spawn(&corpus, &index);
+    mcp.initialize();
+
+    let sub = mcp.call_tool(201, "cbeta_verify_quote", json!({ "q": "真性有為空" }));
+    assert_eq!(
+        sub["is_original"], true,
+        "substring must be original: {sub}"
+    );
+    assert_eq!(sub["exact_hit"]["line_id"], "T30n1578_p0268b21");
+
+    let multi = mcp.call_tool(
+        202,
+        "cbeta_verify_quote",
+        json!({ "q": "真性有為空，如幻緣生故，無為無有實" }),
+    );
+    assert_eq!(
+        multi["is_original"], true,
+        "cross-line must be original: {multi}"
+    );
+    let matched = multi["matched_lines"].as_array().expect("matched_lines");
+    assert_eq!(matched.len(), 2, "must span b21+b22: {multi}");
+}
+
+#[test]
+fn mcp_get_passage_read_paged_and_script_s() {
+    let corpus = mini_corpus();
+    let index = temp_dir("mcp-read-paged");
+    build_mini(&corpus, &index);
+    let mut mcp = McpChild::spawn(&corpus, &index);
+    mcp.initialize();
+
+    let read = mcp.call_tool(
+        301,
+        "cbeta_get_passage",
+        json!({
+            "action": "read",
+            "work": "T1578",
+            "juan": 1,
+            "limit": 1,
+            "offset": 0,
+            "start_line_id": "T30n1578_p0268b21",
+            "script": "s"
+        }),
+    );
+    assert_eq!(read["total"], 2);
+    assert_eq!(read["has_more"], true);
+    let hits = read["hits"].as_array().expect("hits");
+    assert_eq!(hits.len(), 1);
+    assert_eq!(hits[0]["line_id"], "T30n1578_p0268b21");
+    assert!(hits[0]["title"].as_str().unwrap_or("").contains('论'));
+}
+
+#[test]
+fn mcp_list_catalog_simplified_and_paged() {
+    let corpus = mini_corpus();
+    let index = temp_dir("mcp-cat-simp");
+    build_mini(&corpus, &index);
+    let mut mcp = McpChild::spawn(&corpus, &index);
+    mcp.initialize();
+
+    let cat = mcp.call_tool(
+        401,
+        "cbeta_list_catalog",
+        json!({
+            "author": ["鸠摩罗什"],
+            "title": ["金刚"],
+            "limit": 1,
+            "offset": 0
+        }),
+    );
+    let arr = cat.as_array().expect("top-level JSON array");
+    assert_eq!(arr.len(), 1);
+    assert_eq!(arr[0]["work_id"], "T0235");
+}
+
 // Silence unused import warning if Command is only used via cbeta_env path.
 #[allow(dead_code)]
 fn _bin() -> Command {

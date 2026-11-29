@@ -81,16 +81,56 @@ pub fn add_lines(
     Ok(())
 }
 
+/// Default writer heap budget (128 MB) to avoid excessive segment fragmentation.
+const DEFAULT_WRITER_HEAP_BYTES: usize = 128_000_000;
+const MIN_WRITER_HEAP_MB: usize = 15;
+const MAX_WRITER_HEAP_MB: usize = 1024;
+/// Use single-threaded indexing for small corpora so doc order stays deterministic in 1 segment.
+const SINGLE_THREAD_LINE_THRESHOLD: usize = 10_000;
+const SMALL_WRITER_HEAP_BYTES: usize = 50_000_000;
+/// Merge segments down when a bulk write produces more than this count.
+const MERGE_SEGMENT_THRESHOLD: usize = 4;
+
+/// Resolve Tantivy writer heap size in bytes (`CBETA_WRITER_HEAP_MB`, clamped 15..=1024).
+pub fn writer_heap_bytes() -> usize {
+    if let Ok(raw) = std::env::var("CBETA_WRITER_HEAP_MB") {
+        if let Ok(mb) = raw.trim().parse::<usize>() {
+            return mb.clamp(MIN_WRITER_HEAP_MB, MAX_WRITER_HEAP_MB) * 1_000_000;
+        }
+    }
+    DEFAULT_WRITER_HEAP_BYTES
+}
+
+/// Merge segments when count exceeds `threshold` (caller must use `NoMergePolicy` first).
+pub(crate) fn merge_if_fragmented(
+    index: &Index,
+    writer: &mut IndexWriter,
+    threshold: usize,
+) -> Result<bool> {
+    let seg_ids = index.searchable_segment_ids()?;
+    if seg_ids.len() > threshold {
+        let _ = writer.merge(&seg_ids).wait()?;
+        return Ok(true);
+    }
+    Ok(false)
+}
+
 /// Write Tantivy segment files into an existing directory (no rename; caller publishes).
 pub fn write_tantivy_dir(dir: &Path, lines: &[IndexableLine], gaiji: &GaijiMap) -> Result<()> {
     let line_schema = build_line_schema();
     let mmap = MmapDirectory::open(dir)?;
     let index = Index::create(mmap, line_schema.schema.clone(), Default::default())?;
     register_tokenizers(&index);
-    let mut writer = index.writer(15_000_000)?;
+    let mut writer = if lines.len() < SINGLE_THREAD_LINE_THRESHOLD {
+        index.writer_with_num_threads(1, writer_heap_bytes().min(SMALL_WRITER_HEAP_BYTES))?
+    } else {
+        index.writer(writer_heap_bytes())?
+    };
+    writer.set_merge_policy(Box::new(tantivy::indexer::NoMergePolicy));
     add_lines(&mut writer, &line_schema, lines, gaiji)?;
     writer.commit()?;
-    drop(writer);
+    let _ = merge_if_fragmented(&index, &mut writer, MERGE_SEGMENT_THRESHOLD)?;
+    writer.wait_merging_threads()?;
     Ok(())
 }
 
@@ -291,6 +331,53 @@ mod tests {
         assert!(final_dir.is_dir());
         assert!(!tmp.exists());
         let _ = fs::remove_dir_all(&dir);
+    }
+
+    #[test]
+    fn writer_heap_bytes_respects_env_and_clamps() {
+        static LOCK: std::sync::Mutex<()> = std::sync::Mutex::new(());
+        let _g = LOCK
+            .lock()
+            .unwrap_or_else(std::sync::PoisonError::into_inner);
+        std::env::remove_var("CBETA_WRITER_HEAP_MB");
+        assert_eq!(writer_heap_bytes(), DEFAULT_WRITER_HEAP_BYTES);
+
+        std::env::set_var("CBETA_WRITER_HEAP_MB", "64");
+        assert_eq!(writer_heap_bytes(), 64_000_000);
+
+        std::env::set_var("CBETA_WRITER_HEAP_MB", "1");
+        assert_eq!(writer_heap_bytes(), 15_000_000);
+
+        std::env::set_var("CBETA_WRITER_HEAP_MB", "99999");
+        assert_eq!(writer_heap_bytes(), 1_024_000_000);
+
+        std::env::set_var("CBETA_WRITER_HEAP_MB", "not-a-number");
+        assert_eq!(writer_heap_bytes(), DEFAULT_WRITER_HEAP_BYTES);
+
+        std::env::remove_var("CBETA_WRITER_HEAP_MB");
+    }
+
+    #[test]
+    fn merge_if_fragmented_consolidates_multiple_commits() {
+        let (index, fields) = create_ram_index().expect("ram");
+        let mut writer = index.writer(15_000_000).expect("writer");
+        writer.set_merge_policy(Box::new(tantivy::indexer::NoMergePolicy));
+        let rows = sample_lines();
+        for row in &rows {
+            add_lines(
+                &mut writer,
+                &fields,
+                std::slice::from_ref(row),
+                &GaijiMap::default(),
+            )
+            .expect("add");
+            writer.commit().expect("commit");
+        }
+        assert!(index.searchable_segment_ids().unwrap().len() >= 2);
+        assert!(merge_if_fragmented(&index, &mut writer, 1).expect("merge"));
+        assert!(!merge_if_fragmented(&index, &mut writer, 1).expect("skip"));
+        assert_eq!(index.searchable_segment_ids().unwrap().len(), 1);
+        writer.wait_merging_threads().expect("wait");
     }
 
     #[test]

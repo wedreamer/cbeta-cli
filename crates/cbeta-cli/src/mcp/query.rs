@@ -4,7 +4,7 @@ use cbeta_core::{Filters, ParsedQuery};
 
 use super::tools::SearchArgs;
 
-/// Build `ParsedQuery` from search args (`q` or `clauses` + `mode`).
+/// Build `ParsedQuery` from search args (`q` or `clauses` + `mode` + optional `within_chars`).
 pub(crate) fn build_parsed_query(args: &SearchArgs) -> Result<ParsedQuery, String> {
     let clauses = args
         .clauses
@@ -24,12 +24,13 @@ pub(crate) fn build_parsed_query(args: &SearchArgs) -> Result<ParsedQuery, Strin
             .unwrap_or("near")
             .trim()
             .to_ascii_lowercase();
+        let within = args.within_chars.unwrap_or(30);
         return match mode.as_str() {
             "near" => Ok(ParsedQuery {
                 raw: clauses.join("+"),
                 mode: "near".into(),
                 terms: clauses,
-                within_chars: Some(30),
+                within_chars: Some(within),
                 wildcard: None,
                 ordered: Some(false),
                 bool_op: None,
@@ -39,7 +40,7 @@ pub(crate) fn build_parsed_query(args: &SearchArgs) -> Result<ParsedQuery, Strin
                 raw: clauses.join("*"),
                 mode: "before".into(),
                 terms: clauses,
-                within_chars: Some(30),
+                within_chars: Some(within),
                 wildcard: None,
                 ordered: Some(true),
                 bool_op: None,
@@ -47,7 +48,7 @@ pub(crate) fn build_parsed_query(args: &SearchArgs) -> Result<ParsedQuery, Strin
             }),
             "keyword" | "phrase" => Ok(ParsedQuery {
                 raw: clauses.join(" "),
-                mode: mode.clone(),
+                mode,
                 terms: clauses,
                 within_chars: None,
                 wildcard: None,
@@ -79,16 +80,25 @@ pub(crate) fn build_parsed_query(args: &SearchArgs) -> Result<ParsedQuery, Strin
             }
         }
     }
+    if let Some(w) = args.within_chars {
+        if parsed.mode == "near" || parsed.mode == "before" {
+            parsed.within_chars = Some(w);
+        }
+    }
     Ok(parsed)
 }
 
-/// Map optional filter fields into `Filters` (CLI / MCP / REST twins).
+/// Map optional filter fields into [`Filters`].
+#[allow(clippy::too_many_arguments)]
 pub(crate) fn filters_from(
     canon: Option<String>,
     authors: Vec<String>,
     types: Vec<String>,
     works: Vec<String>,
     titles: Vec<String>,
+    categories: Vec<String>,
+    dynasties: Vec<String>,
+    juans: Vec<u32>,
 ) -> Filters {
     Filters {
         canons: canon.into_iter().collect(),
@@ -96,7 +106,9 @@ pub(crate) fn filters_from(
         types,
         works,
         titles,
-        ..Filters::default()
+        categories,
+        dynasties,
+        juans,
     }
 }
 
@@ -105,64 +117,50 @@ mod tests {
     #![allow(clippy::unwrap_used, clippy::expect_used)]
 
     use super::*;
-    use crate::mcp::tools::SearchArgs;
-
-    fn empty_search() -> SearchArgs {
-        SearchArgs {
-            q: None,
-            mode: None,
-            clauses: None,
-            work: None,
-            author: None,
-            canon: None,
-            types: None,
-            title: None,
-        }
-    }
 
     #[test]
-    fn build_parsed_query_clauses_modes() {
+    fn build_parsed_query_clauses_modes_and_within_chars() {
         let near = build_parsed_query(&SearchArgs {
             clauses: Some(vec!["真性".into(), " 有為 ".into(), "".into()]),
             mode: Some("NEAR".into()),
-            ..empty_search()
+            within_chars: Some(12),
+            ..SearchArgs::default()
         })
         .unwrap();
         assert_eq!(near.mode, "near");
         assert_eq!(near.ordered, Some(false));
-        assert_eq!(near.within_chars, Some(30));
+        assert_eq!(near.within_chars, Some(12));
         assert_eq!(near.terms, vec!["真性", "有為"]);
 
         let before = build_parsed_query(&SearchArgs {
             clauses: Some(vec!["空".into(), "缘".into()]),
             mode: Some("before".into()),
-            ..empty_search()
+            ..SearchArgs::default()
         })
         .unwrap();
         assert_eq!(before.mode, "before");
         assert_eq!(before.ordered, Some(true));
+        assert_eq!(before.within_chars, Some(30));
 
         let kw = build_parsed_query(&SearchArgs {
             clauses: Some(vec!["空性".into()]),
             mode: Some("keyword".into()),
-            ..empty_search()
+            ..SearchArgs::default()
         })
         .unwrap();
         assert_eq!(kw.mode, "keyword");
-        assert!(kw.within_chars.is_none());
 
         let phrase = build_parsed_query(&SearchArgs {
             clauses: Some(vec!["如幻".into(), "缘生".into()]),
             mode: Some("phrase".into()),
-            ..empty_search()
+            ..SearchArgs::default()
         })
         .unwrap();
         assert_eq!(phrase.mode, "phrase");
 
         let default_near = build_parsed_query(&SearchArgs {
             clauses: Some(vec!["a".into(), "b".into()]),
-            mode: None,
-            ..empty_search()
+            ..SearchArgs::default()
         })
         .unwrap();
         assert_eq!(default_near.mode, "near");
@@ -170,7 +168,7 @@ mod tests {
         let err = build_parsed_query(&SearchArgs {
             clauses: Some(vec!["a".into()]),
             mode: Some("fuzzy".into()),
-            ..empty_search()
+            ..SearchArgs::default()
         })
         .unwrap_err();
         assert!(err.contains("unknown mode"));
@@ -181,7 +179,7 @@ mod tests {
         let p = build_parsed_query(&SearchArgs {
             q: Some(" 真性有为空 ".into()),
             mode: Some("phrase".into()),
-            ..empty_search()
+            ..SearchArgs::default()
         })
         .unwrap();
         assert_eq!(p.mode, "phrase");
@@ -189,29 +187,31 @@ mod tests {
         let near_keep = build_parsed_query(&SearchArgs {
             q: Some("空性+缘生".into()),
             mode: Some("near".into()),
-            ..empty_search()
+            within_chars: Some(16),
+            ..SearchArgs::default()
         })
         .unwrap();
         assert_eq!(near_keep.mode, "near");
+        assert_eq!(near_keep.within_chars, Some(16));
 
         let bad = build_parsed_query(&SearchArgs {
             q: Some("空".into()),
             mode: Some("semantic".into()),
-            ..empty_search()
+            ..SearchArgs::default()
         })
         .unwrap_err();
         assert!(bad.contains("unknown mode"));
 
         let missing = build_parsed_query(&SearchArgs {
             q: Some("  ".into()),
-            ..empty_search()
+            ..SearchArgs::default()
         })
         .unwrap_err();
         assert!(missing.contains("requires q or clauses"));
 
         let parse_err = build_parsed_query(&SearchArgs {
             q: Some("空性＋缘生".into()),
-            ..empty_search()
+            ..SearchArgs::default()
         })
         .unwrap_err();
         assert!(parse_err.contains("fullwidth"));
@@ -225,11 +225,17 @@ mod tests {
             vec!["lun".into()],
             vec!["T1578".into()],
             vec!["掌珍".into()],
+            vec!["瑜伽部類".into()],
+            vec!["唐".into()],
+            vec![1],
         );
         assert_eq!(f.canons, vec!["T"]);
         assert_eq!(f.authors, vec!["玄奘"]);
         assert_eq!(f.types, vec!["lun"]);
         assert_eq!(f.works, vec!["T1578"]);
         assert_eq!(f.titles, vec!["掌珍"]);
+        assert_eq!(f.categories, vec!["瑜伽部類"]);
+        assert_eq!(f.dynasties, vec!["唐"]);
+        assert_eq!(f.juans, vec![1]);
     }
 }
