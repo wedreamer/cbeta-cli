@@ -199,6 +199,22 @@ mod tests {
         let idx2 = holder.get().expect("reloaded art2");
         assert_eq!(idx2.artifact, art2);
 
+        // Cached fast-path within 2s RELOAD_CHECK_INTERVAL + identical CURRENT no-op after >2s.
+        assert_eq!(holder.get().unwrap().artifact, art2);
+        if let Ok(mut g) = holder.0.write() {
+            g.last_check = Instant::now() - Duration::from_secs(5);
+        }
+        assert_eq!(holder.get().unwrap().artifact, art2);
+
+        // CURRENT pointing to an existing directory with broken/empty Tantivy retains idx2.
+        let broken_dir = root.join("broken-art");
+        fs::create_dir_all(&broken_dir).unwrap();
+        fs::write(root.join("CURRENT"), "broken-art\n").unwrap();
+        if let Ok(mut g) = holder.0.write() {
+            g.last_check = Instant::now() - Duration::from_secs(5);
+        }
+        assert_eq!(holder.get().unwrap().artifact, art2);
+
         assert!(IndexHolder::from_root(None).get().is_none());
         assert!(IndexHolder::fixed(Some(idx2.clone())).get().is_some());
         let _ = fs::remove_dir_all(&hidden_parent);

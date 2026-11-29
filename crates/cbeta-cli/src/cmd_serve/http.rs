@@ -397,6 +397,26 @@ mod tests {
         let (st, body) = http_post(&addr, r#"{"q":""}"#);
         assert!(st == 400 || st == 500, "{st} {body}");
 
+        // Exercise stateful StreamableHttpService factory closure on /mcp in-process.
+        let mut mcp_stream = TcpStream::connect(&addr).unwrap();
+        mcp_stream
+            .set_read_timeout(Some(Duration::from_secs(2)))
+            .unwrap();
+        let mcp_init = r#"{"jsonrpc":"2.0","id":1,"method":"initialize","params":{"protocolVersion":"2024-11-05","clientInfo":{"name":"unit","version":"0"},"capabilities":{}}}"#;
+        let mcp_req = format!(
+            "POST /mcp HTTP/1.1\r\nHost: {addr}\r\nContent-Type: application/json\r\nAccept: application/json, text/event-stream\r\nContent-Length: {}\r\nConnection: close\r\n\r\n{mcp_init}",
+            mcp_init.len()
+        );
+        mcp_stream.write_all(mcp_req.as_bytes()).unwrap();
+        let mut mcp_buf = [0u8; 4096];
+        let n = mcp_stream.read(&mut mcp_buf).unwrap_or(0);
+        let head = String::from_utf8_lossy(&mcp_buf[..n]);
+        assert!(
+            head.starts_with("HTTP/1.1 200"),
+            "stateful /mcp init: {head}"
+        );
+        drop(mcp_stream);
+
         cancel.cancel();
         handle.join().unwrap();
         std::env::remove_var("CBETA_CORPUS");
@@ -462,6 +482,25 @@ mod tests {
         stream.read_to_string(&mut raw).unwrap();
         assert!(raw.starts_with("HTTP/1.1 200"));
         assert!(raw.contains("T30n1578_p0268b21"));
+
+        // Exercise stateless StreamableHttpService factory closure on /mcp in-process.
+        let mut mcp_stream = TcpStream::connect(&bind_addr).unwrap();
+        mcp_stream
+            .set_read_timeout(Some(Duration::from_secs(2)))
+            .unwrap();
+        let mcp_call = r#"{"jsonrpc":"2.0","id":2,"method":"tools/call","params":{"name":"cbeta_index_info","arguments":{}}}"#;
+        let mcp_req = format!(
+            "POST /mcp HTTP/1.1\r\nHost: any.host\r\nAuthorization: Bearer unit-tok\r\nContent-Type: application/json\r\nAccept: application/json, text/event-stream\r\nContent-Length: {}\r\nConnection: close\r\n\r\n{mcp_call}",
+            mcp_call.len()
+        );
+        mcp_stream.write_all(mcp_req.as_bytes()).unwrap();
+        let mut mcp_raw = String::new();
+        let _ = mcp_stream.read_to_string(&mut mcp_raw);
+        assert!(
+            mcp_raw.starts_with("HTTP/1.1 200"),
+            "stateless /mcp tools/call: {mcp_raw}"
+        );
+        assert!(mcp_raw.contains("2026R2"), "{mcp_raw}");
 
         cancel.cancel();
         handle.join().unwrap();
